@@ -13,6 +13,10 @@ output as the CLI writes it, EXIT_FAILS, true when a non-zero exit is FAILED wha
 last line says, and
 
     env(table, folder) -> dict    variables to add to the environment of the CLI
+    check_quota(reply, stderr, nested)   a quota stop on stderr or in the nested log
+
+and SIGN_IN_DIRS and NESTED_LOG, the folders that the step deletes and the log
+that it copies from the step home of a wrapped step
 
 See runner/README.md for the contract and how to add an adapter.
 """
@@ -54,6 +58,10 @@ class Reply:
     commands: int | None = None
     # why the run is not a result, whatever its last line says (require_commands)
     unavailable: str | None = None
+    # why the run is FAILED, whatever its last line says (the status of the CLI's result)
+    failed: str | None = None
+    # the text of a quota stop: the run is FAILED with "quota stop: <text>", whatever its last line says
+    quota: str | None = None
 
 
 def count(v) -> int:

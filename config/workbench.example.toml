@@ -50,22 +50,48 @@ push_token_file = "/absolute/path/of/the/push-token"
 [deliver]
 # `python -m wb deliver <id>`: the chain after ready, with no model. Each list
 # is a command with no shell, run in the work folder; wb fills {id}, {head},
-# {base}, {branch} and {pr} in each word. An empty list stops the run. Each
-# list is your own command, set in the local config only; wb/README.md, "The
-# commands of deliver", says what each must accept and print.
+# {base}, {branch} and {pr} in each word. An empty list stops the run.
 retry_seconds = 300      # busy host-test slot: wait, try again
 slot_seconds = 14400     # then STOP
 command_seconds = 7200   # limit of 1 command
 review_state = "In Review"
-gate_source = []         # stdout: the source of the gate script
+gate_source = []         # stdout: delivery_check.py
 ado = []                 # + state|comment|field <id> ...
 
 [deliver.default]        # no --repo; else [deliver.<repos name>]
-# Your own commands, in the local config only, for example
+# The hosts go in the local config only, for example
 # host_test = ["/absolute/path/of/host_test.sh", "{head}"]
 host_test = []
 code_review = []
 second_review = []
+
+[gate]
+# `python -m wb gate <id>`: the test merge of the base and the full suite on each
+# test host (ssh aliases), then the gate record. The hosts go in the local
+# config only, for example hosts = ["<ssh alias 1>", "<ssh alias 2>"].
+hosts = []
+command_seconds = 3600   # limit of 1 host: the bundle, the clone and the suite
+
+[gate.default]           # no --repo; else [gate.<repos name>], with an optional hosts
+kind = "python"          # python: python3 -m pytest -q; node: npm ci, then npm test
+
+[board]
+# `python -m wb board`: purges closed or stale item owners (stale_hours: a
+# finite number above 0, default 6), flags quiet items (quiet_hours: a finite
+# number above 0, default 2), and prints managed items, batches and run totals
+# against run_cap (a whole number above 0, default 6).
+# board.presenter_file: optional local PNG or SVG file (at most 131072 bytes;
+# leading ~ is expanded) inlined on the Active work card of `wb pages` instead
+# of the repository drawing; empty or invalid falls back. Set a host path in
+# the local config only, for example "~/presenter.png".
+stale_hours = 6
+quiet_hours = 2
+run_cap = 6
+presenter_file = ""
+
+[board.hosts]
+# Maps runner names to host labels for `on=<host>` on `wb board`. Set host
+# names in the local config only, for example claude = "example-host".
 
 [specs]
 home = "specs/"
@@ -75,6 +101,10 @@ max_kb = 8
 # The most questions for the owner in 1 batch of specs. The decision rights
 # answer the other open questions.
 max_questions = 5
+# Optional read-only command list (no shell) run by `wb intake` after the spec
+# passes format checks, with the spec path appended (60 s timeout, fail closed).
+# Empty: unset (`wb intake` prints a NOTE line and goes on).
+ruling_check = []
 
 [triage]
 # The most Low findings of a Lows list that 1 spec takes, from the files that
@@ -91,6 +121,19 @@ main_session = "claude-opus-5-5"
 [review]
 # The level of the builder's own code review before the handoff.
 code_review_level = "high"
+# true: at Medium and High tier, the run-next that sets an item ready starts
+# 1 detached third review of the pushed head on the runner of
+# [roles.third-reviewer] (wb/README.md). It never holds the item up, and its
+# findings never count in the verdict.
+third_reviewer = false
+
+# The baseline of the secret guard (wb/README.md): the hits that the owner
+# reviewed once, 1 line <class> <kind> <path> <sha256> each (kind: ignored or
+# tracked). An absolute path outside the code clone, work.home and state.home;
+# the owner edits it by hand, and a new entry needs the owner's approval.
+# Default: none.
+# [guard]
+# baseline_file = "/absolute/path/of/the/guard-baseline.txt"
 
 [tracker]
 # The 2 cost fields of a work item (see docs/ado-setup.md).
@@ -99,6 +142,26 @@ main_session_cost_field = "Custom.MainSessionCostUSD"
 # The tracker that the stage machine (python -m wb) writes: "local" keeps
 # each work item in a file of its item folder (config:state.home).
 kind = "local"
+
+# The ADO sync of the stage machine (wb/README.md, "ADO sync"): at each
+# transition wb sets the state of the ADO work item, and never moves a state
+# set by hand back. Off when the table is missing or enabled = false. The
+# token file holds 1 token with work-item read and write scope, mode 0600; wb
+# sends it only to https://dev.azure.com/. Private: set it in the local file.
+# [ado]
+# enabled = true
+# org_url = "https://dev.azure.com/example/"
+# project = "Example"
+# token_file = "/absolute/path/of/the/ado-token"
+# timeout_seconds = 10
+# start_states = ["New", "Draft", "Approved"]
+# defect_tag = "escaped-defect"
+# [ado.states]
+# intake = "Approved"
+# build = "Executing"
+# ready = "In Review"
+# wait = "Waiting for Owner"    # default: owner.waiting_state
+# done = "Done"
 
 [state]
 # The item folders of the stage machine (python -m wb): state.json, the
@@ -114,6 +177,20 @@ home = "state/"
 home = "work/"
 base = "main"
 
+[disk]
+# The check before each run of an item (python -m wb run-next) and python -m
+# wb scratch check: the item does not start when /tmp has fewer free inodes or
+# MB than tmp_inodes or tmp_mb, or state.home or work.home fewer than
+# home_inodes or home_mb. wb status shows each one below twice its limit. The
+# sweep (python -m wb scratch sweep) deletes the scratch folders of /tmp of the
+# runner user that are older than sweep_hours and in use by no process of it.
+# Each value is a whole number above 0; a missing key takes the value here.
+tmp_inodes = 100000
+tmp_mb = 1024
+home_inodes = 20000
+home_mb = 512
+sweep_hours = 12
+
 [pages]
 # The browser storage key of the theme choice of the site viewer that serves the
 # pages (python -m wb pages): 1 to 64 letters, digits, ., _ and -. Private:
@@ -124,7 +201,7 @@ theme_key = ""
 # to 65535 and a path that ends with /, with no query or fragment and no " or <.
 # An item id of digits links to <ado_url><id>. Private: set it in the local file only.
 ado_url = ""
-# The IANA time zone of the times on the pages, for example UTC. Empty: UTC.
+# The IANA time zone of the times on the pages, for example America/North_Dakota/Center. Empty: UTC.
 time_zone = ""
 # The host and the wb command of the line to copy of a case 3 or 4 wait on the
 # state page: <wb_command> approve <id> high, or <wb_command> answer <id> --file <file>.
@@ -157,13 +234,80 @@ command = []
 # click target. Private: set it in the local file only.
 page_url = ""
 # In these hours of pages.time_zone a Needs-you push waits for the next digest.
-quiet = "22:00-07:00"
+quiet = "22:00-06:30"
 # The times of the digest in pages.time_zone.
-digests = ["08:00"]
+digests = ["07:00", "19:00"]
 # The FYI lines go in 1 push at most each fyi_minutes.
 fyi_minutes = 30
 # 1 reminder of a Needs-you push after remind_hours, while the item still shows it.
 remind_hours = 4
+# The token-totals line at the end of the digest (1 line with these 4 placeholders; else a warning and the default):
+# tokens_line = "Tokens today: input {input}, output {output}, cache-read {cache_read}, cache-write {cache_write}"
+
+[pester]
+# python -m wb pester, a cron job each 5 minutes, pushes the owner while an
+# item waits, through notify.command (wb/README.md). true: wb notify sends
+# no push of its own for a wait or a High tier ready.
+enabled = false
+# In these hours of pages.time_zone a new wait still pushes; a repeat and a
+# pile-up push wait for their end.
+quiet = "23:00-06:00"
+
+[call]
+# python -m wb call check (a cron job each day at 06:05) turns the calls on
+# when most pushes of wb pester wait over 2 hours; python -m wb call tick (a
+# cron job at 1-59/5) places at most 1 call (wb/README.md). The Twilio key,
+# the numbers and WB_CALL_MODE are in this file, mode 600: never in a config.
+# WB_CALL_VOICE=Google.en-US-Chirp3-HD-Aoede
+env_file = "~/.config/wb-call.env"
+# python -m wb call test refuses a test call this many seconds after the last one;
+# 0 turns the check off.
+# test_gap_seconds = 30
+# Seconds to pause before the first words of a call (0 to 5, default 1; 0 gives no Pause).
+# answer_pause_seconds = 1
+
+# [spec_answer]
+# The texts of wb answer at a spec-check stop (wb/README.md). Each value is
+# 1 line with its placeholder; heading starts with "## ". The code defaults:
+# wait_text = "The spec check asks questions ({line}). Answer with wb answer, or amend the spec and run wb intake again."
+# heading = "## Answers to the spec check (step {step})"
+# bad_file = "the answer needs 1 line for each of the {n} points: <k>. wording: <text> or <k>. change: <AC|scope|tier|live>: <text>"
+# no_count = "the last spec check did not ask these questions: run wb intake again"
+# check_failed = "the answered spec fails the intake check: {problems}"
+
+# [tokens]
+# python -m wb tokens, the token report of the runs and the registered Meeseeks
+# sessions, its weekly push (wb notify) and its page tokens.html (wb/README.md).
+# sessions_file: the session records of wb tokens import, on the host of wb.
+# register_file: the sessions of cost/session_usage.py register, on the Mac.
+# The weekly push goes at the first wb notify run at or after weekly_day
+# (Mon to Sun) and weekly_time (HH:MM in pages.time_zone). Each text is 1 line
+# with exactly the placeholders of its default; else a warning and the default.
+# The code defaults:
+# sessions_file = "~/.local/state/workbench/token-sessions.jsonl"
+# register_file = "~/.config/workbench/token-sessions.toml"
+# weekly_day = "Mon"
+# weekly_time = "07:00"
+# merge_line = "Tokens: input {input}, output {output}, cache-read {cache_read}, cache-write {cache_write}, usd {usd}, rounds {rounds}, runs {runs} ({no_data} with no data)"
+# weekly_title = "Workbench tokens, week {week}: ${usd}"
+# weekly_body = "{runs} runs and {sessions} session records. Input {input}, output {output}, cache-read {cache_read}, cache-write {cache_write}. {no_data} with no data. Top batches: {top}."
+
+# [review_grade]
+# The waits (case 2) of the grade check of the reviewer reply (wb/README.md).
+# Each value is 1 line with its placeholders. The code defaults:
+# no_second_line = "No grade line for the {total} second-review findings (step {step})."
+# ungraded = "{count} Critical, High or blocking findings lack a grade."
+# bad_grade = "{count} Critical, High or blocking findings are Unlikely or Contrived."
+# count_mismatch = "The reviewer says {said} blocking; {count} lines qualify."
+# count_off = "{total} second-review findings; {sum} counted, {lines} verify lines."
+
+[rework_repeat]
+# Repeated-finding detection and stop texts of the rework step (wb/README.md).
+# margin: whole number 0 to 20 (lines around a cite blamed to an earlier rework).
+margin = 3
+# Each text is 1 line with its placeholders.
+stopped_text = "The rework stopped: {line}"
+repeat_text = "Rework round {round} stops at a repeated finding. Design question: {question}"
 
 [repos]
 # The repositories that `wb intake --repo <name>` can name: a name of
@@ -176,6 +320,13 @@ remind_hours = 4
 # The time limit of 1 step of the stage machine, in seconds; a step gets the
 # smaller of this and the time that is left in the item's budget.
 max_seconds = 3600
+
+[wait]
+# python -m wb wait: the time limits and the poll, in seconds.
+# default_seconds = 540
+# max_seconds = 3600
+# mcp_max_seconds = 540
+# poll_seconds = 2
 
 # The runners: 1 table for each runner that a role can use. `adapter` picks
 # the code that drives the CLI (runner/adapters/), `model` is the full model
@@ -205,7 +356,8 @@ setting_sources = []
 [runners.codex]
 adapter = "codex"
 model = "gpt-6.1-sol"
-# read-only or workspace-write (codex exec -s).
+# read-only or workspace-write (codex exec -s), or wrap (a build in
+# scripts/wrap-codex.sh write, no -s; see [runners.codex-build]).
 sandbox = "read-only"
 # Optional, in any runner table: a wrapper command of the host. The step runs
 # wrap + the command of the adapter (runner/README.md, "The wrap").
@@ -218,6 +370,27 @@ sandbox = "read-only"
 # adapter except fake.
 # guard = true
 
+[review_pr]
+# python -m wb review-pr <repo-key> <number> (wb/README.md): the 2 runners of
+# the read-only review of a pull request of another user. Each has no shell
+# and no write (claude: Read, Grep and Glob at most, no setting source;
+# codex: read-only) and a read wrap; wb refuses any other runner.
+reviewer = "claude-pr-check"
+second_reviewer = "codex-pr-check"
+
+[runners.claude-pr-check]
+adapter = "claude"
+model = "claude-opus-5-5"
+allowed_tools = ["Read", "Grep", "Glob"]
+setting_sources = []
+wrap = ["/absolute/path/of/scripts/wrap-step.sh", "read"]
+
+[runners.codex-pr-check]
+adapter = "codex"
+model = "gpt-6.1-sol"
+sandbox = "read-only"
+wrap = ["/absolute/path/of/a/codex-wrapper", "read"]
+
 [runners.opencode-local]
 # A local model behind an OpenAI-compatible API, through opencode. No role
 # maps to it: a new runner runs the reference items first (reference/).
@@ -229,6 +402,35 @@ base_url = "http://localhost:11434/v1"
 # the step has no terminal.
 edit = "allow"
 bash = "allow"
+
+[runners.neon]
+# Gemini 4 Neon through the Antigravity CLI (agy), read-only, as a third
+# reviewer. Unused until a role maps to it. Only in its wrap: the wrap gives
+# the prompt and the sign-in, and its hook allows only the read tools
+# (runner/README.md).
+adapter = "antigravity"
+model = "gemini-4-neon-high"
+# true makes a run with no read_file UNAVAILABLE, whatever its last line says.
+require_reads = true
+wrap = ["/absolute/path/of/scripts/wrap-neon.sh", "read"]
+
+[runners.neon-build]
+# Gemini 4 Neon as a builder: the same CLI in the write mode of its wrap (the
+# work folder writable, a claude shim for its self-review, an allow list in
+# its hook). Unused until a role maps to it (runner/README.md).
+adapter = "antigravity"
+model = "gemini-4-neon-high"
+wrap = ["/absolute/path/of/scripts/wrap-neon.sh", "write"]
+
+[runners.codex-build]
+# Codex as a builder, with its own sandbox off in its build wrap (the work
+# folder writable, its own sign-in home, a claude shim for its self-review that
+# runs Codex read-only). Unused until a role maps to it (runner/README.md).
+adapter = "codex"
+model = "gpt-6.1-sol"
+sandbox = "wrap"
+wrap = ["/absolute/path/of/scripts/wrap-codex.sh", "write"]
+require_commands = true
 
 [runners.fake]
 # Replays a reply script; for tests. The path is relative to the repo root.

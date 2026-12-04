@@ -1,4 +1,4 @@
-"""The runners come from config, local file first, else the example."""
+"""the runners come from config, local file first, else the example."""
 
 from __future__ import annotations
 
@@ -123,7 +123,7 @@ def test_role_without_runner_is_a_usage_error():
 
 
 def test_each_example_runner_model_has_a_price():
-    """The models of the example runners are in cost/prices.json."""
+    """the models of the example runners are in cost/prices.json."""
     from runner import pricing
 
     prices = pricing.load()
@@ -157,3 +157,133 @@ def test_each_adapter_takes_the_guard_key(tmp_path):
     for name, table in _example()["runners"].items():
         table = {**table, "guard": True, **({"script": str(script)} if table["adapter"] == "fake" else {})}
         adapters.get(table["adapter"]).validate(name, table)  # no unknown-key error
+
+
+# --- the 2 keys of the builder trial ---
+
+TRIAL_CFG = {"runners": {"opus": {"adapter": "fake", "model": "m"}, "sonnet": {"adapter": "fake", "model": "s"}}}
+
+
+def _trial_roles(builder: dict, **others) -> dict:
+    return {"roles": {"builder": {"persona": "p", "runner": "opus", **builder},
+                      "reviewer": {"persona": "p", "runner": "opus", **others}}}
+
+
+@pytest.mark.parametrize("items", [1, 10, 100])
+def test_small_runner_a_builder_pair_loads(items):
+    config.check_small_runner(TRIAL_CFG, _trial_roles({"small_runner": "sonnet", "small_runner_items": items}))
+    config.check_small_runner(TRIAL_CFG, _trial_roles({"small_runner": "sonnet"}))  # no cap: the keep outcome
+    config.check_small_runner(TRIAL_CFG, _trial_roles({}))
+
+
+@pytest.mark.parametrize("key,value", [("small_runner", "sonnet"), ("small_runner_items", 10)])
+def test_small_runner_a_key_on_another_role_is_a_usage_error(key, value):
+    with pytest.raises(UsageError, match=f"role reviewer: {key} is a key of \\[roles.builder\\] only"):
+        config.check_small_runner(TRIAL_CFG, _trial_roles({}, **{key: value}))
+
+
+@pytest.mark.parametrize("name", ["nope", 7, ["sonnet"]])
+def test_small_runner_an_unknown_runner_is_a_usage_error(name):
+    with pytest.raises(UsageError, match="unknown runner|small_runner must name"):
+        config.check_small_runner(TRIAL_CFG, _trial_roles({"small_runner": name}))
+
+
+@pytest.mark.parametrize("items", [0, 101, -1, "10", True, 10.0, None])
+def test_small_runner_a_bad_count_is_a_usage_error(items):
+    with pytest.raises(UsageError, match="small_runner_items must be a whole number of 1 to 100"):
+        config.check_small_runner(TRIAL_CFG, _trial_roles({"small_runner": "sonnet", "small_runner_items": items}))
+
+
+def test_small_runner_items_needs_small_runner():
+    with pytest.raises(UsageError, match="small_runner_items needs small_runner"):
+        config.check_small_runner(TRIAL_CFG, _trial_roles({"small_runner_items": 10}))
+
+
+def test_small_runner_a_bad_key_is_a_usage_error_at_load(tmp_path, capsys):
+    from wb.cli import main
+    from wb_fakes import make_cfg
+
+    cfg, personas = make_cfg(tmp_path)
+    personas["roles"]["builder"]["small_runner"] = "nope"
+    assert main(["status"], cfg=cfg, personas=personas) == 2
+    assert "wb: unknown runner: nope" in capsys.readouterr().err
+
+
+# --- tier_runners load check ---
+
+@pytest.mark.parametrize("table", [
+    {"Low": "sonnet", "Medium": "sonnet"},
+    {"Low": "sonnet", "Medium": "sonnet", "High": "opus"},
+    {},
+])
+def test_tier_runners_on_reviewer_loads(table):
+    config.check_tier_runners(TRIAL_CFG, _trial_roles({}, tier_runners=table))
+    config.check_small_runner(TRIAL_CFG, _trial_roles({}, tier_runners=table))
+    personas = _trial_roles({})
+    personas["roles"]["rework"] = {"persona": "p", "runner": "opus", "tier_runners": table}
+    config.check_tier_runners(TRIAL_CFG, personas)
+
+
+@pytest.mark.parametrize("role,value,expected", [
+    ("builder", {"Low": "sonnet"}, "role builder: tier_runners"),
+    ("builder", {}, "role builder: tier_runners"),
+    ("reviewer", {"Small": "sonnet"}, "role reviewer: tier_runners"),
+    ("reviewer", {"low": "sonnet"}, "role reviewer: tier_runners"),
+    ("reviewer", {"Low": "nope"}, "role reviewer: tier_runners.*unknown runner: nope"),
+    ("reviewer", {"Low": 1}, "role reviewer: tier_runners"),
+    ("reviewer", {"Low": True}, "role reviewer: tier_runners"),
+    ("reviewer", {"Low": ["sonnet"]}, "role reviewer: tier_runners"),
+    ("reviewer", "sonnet", "role reviewer: tier_runners"),
+    ("reviewer", ["sonnet"], "role reviewer: tier_runners"),
+    ("reviewer", None, "role reviewer: tier_runners"),
+    ("rework", {"Small": "sonnet"}, "role rework: tier_runners"),
+])
+def test_tier_runners_bad_value_is_a_usage_error(role, value, expected):
+    personas = _trial_roles({})
+    personas["roles"]["rework"] = {"persona": "p", "runner": "opus"}
+    personas["roles"][role]["tier_runners"] = value
+    with pytest.raises(UsageError, match=expected):
+        config.check_tier_runners(TRIAL_CFG, personas)
+    with pytest.raises(UsageError, match=expected):
+        config.check_small_runner(TRIAL_CFG, personas)
+
+
+def test_tier_runners_a_bad_key_is_a_usage_error_at_load(tmp_path, capsys):
+    from wb.cli import main
+    from wb_fakes import make_cfg
+
+    cfg, personas = make_cfg(tmp_path)
+    personas["roles"]["reviewer"]["tier_runners"] = {"Low": "nope"}
+    assert main(["status"], cfg=cfg, personas=personas) == 2
+    err = capsys.readouterr().err
+    assert "wb: role reviewer: tier_runners" in err and "unknown runner: nope" in err
+
+
+# --- the example documents the 2 keys, commented out ---
+
+def test_personas_example_loads():
+    text = PERSONAS.read_text(encoding="utf-8")
+    personas = config.load_personas(PERSONAS)
+    config.check_small_runner(_example(), personas)
+    assert not set(config.TRIAL_KEYS) & set(personas["roles"]["builder"])  # each key stays commented out
+    lines = [line for line in text.splitlines() if line.startswith(("# small_runner = ", "# small_runner_items = "))]
+    assert len(lines) == 2
+    builder = tomllib.loads(text.replace("\n# small_runner", "\nsmall_runner"))["roles"]["builder"]
+    assert set(config.TRIAL_KEYS) <= set(builder)  # the commented lines are under [roles.builder]
+    config.check_small_runner(_example(), {"roles": {"builder": builder}})
+
+
+def test_personas_example_has_tier_runners_line():
+    """config/personas.example.toml documents tier_runners commented out under [roles.reviewer]."""
+    text = PERSONAS.read_text(encoding="utf-8")
+    personas = config.load_personas(PERSONAS)
+    assert "tier_runners" not in personas["roles"]["reviewer"]
+    reviewer_section = text.split("\n[roles.reviewer]\n", 1)[1].split("\n[roles.", 1)[0]
+    lines = [line for line in reviewer_section.splitlines() if line.startswith("# tier_runners = {")]
+    assert len(lines) == 1
+    assert "Low" in reviewer_section and "Medium" in reviewer_section and "High" in reviewer_section
+    assert "builder" in reviewer_section and "runner" in reviewer_section
+    uncommented = tomllib.loads(text.replace("\n# tier_runners = ", "\ntier_runners = "))
+    reviewer = uncommented["roles"]["reviewer"]
+    assert isinstance(reviewer["tier_runners"], dict) and set(reviewer["tier_runners"]) <= set(config.TIERS)
+    config.check_tier_runners(_example(), {"roles": {"reviewer": reviewer}})

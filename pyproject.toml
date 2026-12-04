@@ -1,7 +1,7 @@
 [project]
 name = "workbench"
-version = "0.2.0"
-description = "A spec goes in, checked work comes out: the process, roles and prompts, the runner and its adapters, the wb stage machine, its pages and MCP server, the plugin and the secret guard."
+version = "0.3.0"
+description = "A spec goes in, checked work comes out: the process, roles, prompts and cost script."
 requires-python = ">=3.11"
 license = "MIT"
 

@@ -1,0 +1,16 @@
+{
+  "neon-run-tools": {
+    "PreToolUse": [
+      {
+        "matcher": "*",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "/usr/bin/python3 -I ./neon-hook.py",
+            "timeout": 10
+          }
+        ]
+      }
+    ]
+  }
+}

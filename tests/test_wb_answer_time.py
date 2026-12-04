@@ -1,4 +1,4 @@
-"""Each answer records its file, the case of the wait and the time."""
+"""each answer records its file, the case of the wait and the time."""
 
 from __future__ import annotations
 
@@ -44,7 +44,7 @@ def test_a_case_2_and_a_case_4_answer_record_their_case_and_time(cfg, tmp_path, 
     st = state.load(cfg, "a1")
     rec = st["records"]["answers"]
     assert [(r["file"], r["case"]) for r in rec] == [("001.md", 2), ("002.md", 4)]
-    assert all(is_utc(r["time"]) and set(r) == {"file", "case", "time"} for r in rec)
+    assert all(is_utc(r["time"]) and set(r) == {"file", "case", "time", "by"} for r in rec)
     # answers stays a list of path strings, and the prompt reads them
     assert [Path(a).name for a in st["answers"]] == ["001.md", "002.md"]
     assert all(isinstance(a, str) for a in st["answers"])

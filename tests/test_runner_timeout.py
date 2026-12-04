@@ -1,4 +1,4 @@
-"""At the time limit the step stops the CLI and every child
+"""at the time limit the step stops the CLI and every child
 process, and gives TIMEOUT with the seconds used.
 
 A fake `claude` on PATH starts a child that sleeps, writes the child's pid, and

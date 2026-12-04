@@ -6,10 +6,35 @@
 [roles.builder]
 persona = "marge"
 runner = "claude"
+# The builder trial (wb/README.md): the build of a Small item of Low or Medium
+# tier runs on small_runner, another [runners.<name>] table, while the trial is
+# open. small_runner_items (1 to 100) caps the trial items and turns on the stop
+# rule; without it there is no cap. Both keys go on [roles.builder] only.
+# small_runner = "claude-haiku"
+# small_runner_items = 10
+# The builder choice (wb/README.md): the first build of an item of a tier in
+# option_tiers (default ["Low", "Medium"]; only Low and Medium) runs on
+# option_runner, another [runners.<name>] table, while it has no quota stop and
+# fewer than 3 open builds; a build there that fails or is not READY falls back
+# to runner at once. Remove option_runner to go back. [roles.builder] only.
+# option_runner = "neon-build"
+# option_tiers = ["Low", "Medium"]
+# The Codex builder trial (wb/README.md): the first build of a Low item runs on
+# low_runner, its own [runners.<name>] table of adapter codex, while its trial
+# is open and no runner of adapter codex has a quota stop or an open build; a
+# build there that fails or is not READY falls back to runner at once.
+# low_runner_items (1 to 100) caps the trial items and turns on the stop rule.
+# Remove both keys to go back. [roles.builder] only.
+# low_runner = "codex-build"
+# low_runner_items = 10
 
 [roles.reviewer]
 persona = "lisa"
 runner = "claude"
+# Per-tier runner overrides (wb/README.md): an inline table of tier (Low,
+# Medium, High) to a [runners.<name>] table. A tier not in the table falls back
+# to runner. Any role except [roles.builder] (which has its own choices).
+# tier_runners = { Low = "claude-haiku", Medium = "claude-haiku" }
 
 [roles.rework]
 persona = "milhouse"
@@ -35,3 +60,9 @@ runner = "codex"
 # The code review by a second model family (prompts/code-review.md).
 persona = "lisa"
 runner = "codex"
+
+[roles.third-reviewer]
+# The detached review after ready (prompts/code-review.md), with
+# review.third_reviewer on; Neon in its read-only wrap.
+persona = "lisa"
+runner = "neon"

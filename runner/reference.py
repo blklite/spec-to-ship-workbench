@@ -15,14 +15,13 @@ import argparse
 import os
 import re
 import shutil
-import stat
 import subprocess
 import sys
-import tempfile
+import tempfile  # noqa: F401 (scratch.folder makes the folder in tempfile.gettempdir())
 import tomllib
 from pathlib import Path
 
-from runner import ROOT, UsageError
+from runner import ROOT, UsageError, scratch
 from runner.step import run_step
 
 REFERENCE = ROOT / "reference"
@@ -45,6 +44,8 @@ def items(ref_dir: Path = REFERENCE) -> list[dict]:
         for key in ("id", "step", "base"):
             if not isinstance(item.get(key), str) or not item[key]:
                 raise UsageError(f"{folder / 'item.toml'}: the key {key} is missing")
+        if not re.fullmatch(r"[0-9]+[A-Za-z]?", item["id"]):  # the scratch name reference-<id>-<suffix>
+            raise UsageError(f"{folder / 'item.toml'}: id must be digits and 1 optional letter, got {item['id']!r}")
         if not re.fullmatch(r"[0-9a-f]{7,40}", item["base"]):
             raise UsageError(f"{folder / 'item.toml'}: base must be a commit id, got {item['base']!r}")
         found.append({**item, "folder": folder})
@@ -62,24 +63,16 @@ def _git(what: str, *args: str) -> None:
         raise UsageError(f"git {what} failed: {done.stderr.strip()}")
 
 
-def _remove(path: Path) -> None:
-    def writable(func, p, _exc):  # git makes its object files read-only (Windows)
-        os.chmod(p, stat.S_IWRITE)
-        func(p)
-
-    if sys.version_info >= (3, 12):
-        shutil.rmtree(path, onexc=writable)
-    else:
-        shutil.rmtree(path, onerror=writable)
-
-
 def _cell(v) -> str:
     return "" if v is None else " ".join(str(v).split()).replace("|", "\\|")
 
 
+def _tok(v) -> str:
+    return "-" if v is None else f"{v:,}" if isinstance(v, (int, float)) and not isinstance(v, bool) else str(v)
+
+
 def row(item_id: str, counters: dict) -> str:
-    tokens = "/".join("-" if counters.get(f"{k}_tokens") is None else str(counters[f"{k}_tokens"])
-                      for k in ("input", "output", "cache_read", "cache_write"))
+    tokens = "/".join(_tok(counters.get(f"{k}_tokens")) for k in ("input", "output", "cache_read", "cache_write"))
     usd = counters.get("usd")
     dollars = f"{usd:.2f}" if isinstance(usd, float) else ("-" if usd is None else usd)
     cells = (counters["start"][:10], item_id, counters["runner"], counters["model"], counters["status"],
@@ -91,8 +84,7 @@ def row(item_id: str, counters: dict) -> str:
 def run_item(item: dict, runner: str, timeout_s: float, *, cfg=None, repo: Path = ROOT,
              spec_check: Path = SPEC_CHECK, prices_file=None) -> str:
     """1 reference run; returns its row. The clone is deleted on each status."""
-    tmp = Path(tempfile.mkdtemp(prefix=f"reference-{item['id']}-"))
-    try:
+    with scratch.folder(f"reference-{item['id']}-") as tmp:  # a scratch name: wb scratch sweep finds a lost one
         clone = tmp / "clone"
         # --shared: the clone reads the objects of repo, so any base in its history checks out
         _git("clone", "clone", "-q", "--shared", "--no-checkout", str(repo), str(clone))
@@ -101,8 +93,6 @@ def run_item(item: dict, runner: str, timeout_s: float, *, cfg=None, repo: Path 
         prompt = tmp / "prompt.md"
         prompt.write_bytes(prompt_bytes(item["id"], spec_check))
         counters = run_step(clone, prompt, timeout_s, runner, None, cfg=cfg, prices_file=prices_file)
-    finally:
-        _remove(tmp)
     return row(item["id"], counters)
 
 

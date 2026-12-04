@@ -1,8 +1,9 @@
 """`wb pages --out DIR`: read-only HTML pages of the state (see wb/README.md).
 
 index.html holds the counts and the owner's work in 4 sections (the owner feed of
-the state home gives the merges, the outside steps and the order), results.html the measures,
-and 1 breakout page for each status and each stage with items lists the items.
+the state home gives the merges, the outside steps and the order), results.html the measures, tokens.html the
+token report of wb/tokens.py,
+and 1 breakout page for each derived state (wb/phase.py) and each stage with items lists the items.
 The build reads the state home and the run folders with no write, builds in a
 temp folder in the parent of DIR, and replaces DIR only after a full build. It
 replaces only a DIR that is empty, or that holds only what the MARKER file lists.
@@ -10,6 +11,7 @@ replaces only a DIR that is empty, or that holds only what the MARKER file lists
 
 from __future__ import annotations
 
+import base64
 import datetime as dt
 import hashlib
 import html
@@ -18,6 +20,7 @@ import math
 import os
 import re
 import shutil
+import stat
 import statistics
 import tempfile
 from pathlib import Path
@@ -26,9 +29,8 @@ from zoneinfo import ZoneInfo
 
 from runner import UsageError, adapters
 from runner.step import _utc
-from wb import charts, machine, push, state, theme
+from wb import charts, deliver, machine, phase, push, state, status, theme, third, usage, voice
 
-STATUSES = ("running", "waiting", "ready")
 STAGES = ("spec-check", "build", "review", "rework", "delivery")
 NO_DATA = "no data"
 ROLES = ("spec-checker", "builder", "reviewer", "second-reviewer", "rework", "other")  # the stack order of USD by role
@@ -87,6 +89,19 @@ a { color: var(--link); }
 .chart .mark { stroke: var(--mark); stroke-width: 2; }
 .badge { display: inline-block; padding: 0 0.5rem; border-radius: 1rem; background: var(--badge-bg);
   color: var(--badge-fg); font-size: 0.875rem; font-weight: 600; }
+.flag { display: inline-block; padding: 0 0.5rem; border-radius: 1rem; border: 1px solid var(--border);
+  background: var(--surface); font-size: 0.875rem; font-weight: 600; }
+.flag-quiet { background: var(--badge-bg); color: var(--badge-fg); }
+.flag-silent { color: var(--series-2); border-color: var(--series-2); }
+.flag-waiting { color: var(--mark); border-color: var(--mark); }
+.bar { display: inline-block; width: 4rem; height: 0.5rem; margin-left: 0.375rem; vertical-align: middle;
+  background: var(--code-bg); border: 1px solid var(--border); border-radius: 0.25rem; overflow: hidden; }
+.bar span { display: block; height: 100%; }
+.bar-0 { width: 25%; background: var(--series-3); }
+.bar-50 { width: 60%; background: var(--series-1); }
+.bar-75 { width: 80%; background: var(--series-2); }
+.bar-90 { width: 95%; background: var(--series-5); }
+.bar-100 { width: 100%; background: var(--mark); }
 /* a long table scrolls in its own box, under its header row */
 table { border-collapse: separate; border-spacing: 0; display: block; overflow-x: auto; max-height: 70vh;
   width: max-content; max-width: 100%; box-sizing: border-box;
@@ -110,6 +125,12 @@ html[data-js] [role="group"][aria-label="Theme"] { display: flex; gap: 0.25rem; 
   border: 1px solid var(--border); border-radius: 0.5rem; }
 [role="group"][aria-label="Theme"] button[aria-pressed="true"] { color: var(--accent-fg); background: var(--accent-bg);
   border-color: var(--accent-bg); }
+.board-body { display: flex; flex-wrap: nowrap; align-items: flex-start; gap: 1rem; }
+.board-table { flex: 1 1 0; min-width: 0; max-width: 100%; }
+.board-presenter { flex: 0 0 auto; width: 7.5rem; height: auto; }
+@media (max-width: 600px) {
+  .board-presenter { display: none; }
+}
 """)
 
 
@@ -158,7 +179,9 @@ def read_items(home: Path) -> tuple[list[dict], int]:
 
     A stage or a status must be a name, since it becomes a file name."""
     items, bad = [], 0
-    for folder in sorted(p for p in home.iterdir() if p.is_dir()):
+    def skip(p: Path) -> bool:  # wb review-pr; the samples of wb/usage.py, unless an item usage made before
+        return p.name == "pr-reviews" or (p.name == state.USAGE_ID and not (p / "state.json").exists())
+    for folder in sorted(p for p in home.iterdir() if p.is_dir() and not skip(p)):
         st = _json(folder / "state.json")
         if isinstance(st, dict) and st.get("version") == state.VERSION and all(
                 isinstance(st.get(k), str) and state.ITEM_ID.fullmatch(st[k]) for k in ("stage", "status")):
@@ -232,7 +255,7 @@ def _time(v) -> dt.datetime | None:
 
 
 def local_time(v: str, tz: dt.tzinfo) -> str:
-    """<time> with the UTC time to the second, showing the local time as Nov 5, 9:45 AM UTC; the escaped v when
+    """<time> with the UTC time to the second, showing the local time as Nov 5, 3:45 AM CST; the escaped v when
     the time is out of range in UTC or in the zone."""
     t = _time(v)
     try:
@@ -256,7 +279,7 @@ def _counts(items: list[dict], key: str, known: tuple) -> dict:
 
 
 def page_name(kind: str, name: str) -> str:
-    return f"{kind}-{name}.html"
+    return f"{kind}-{phase.slug(name)}.html"
 
 
 def page(title: str, built: str, body: str, key: str | None = None) -> str:
@@ -269,7 +292,7 @@ def page(title: str, built: str, body: str, key: str | None = None) -> str:
     return ('<!DOCTYPE html>\n<html lang="en">\n<head>\n<meta charset="utf-8">\n'
             '<meta name="viewport" content="width=device-width, initial-scale=1">\n'
             f"<title>{esc(title)}</title>\n{head}<style>{STYLE}</style>\n</head>\n"
-            '<body>\n<header>\n<nav><a href="index.html">State</a> <a href="results.html">Results</a></nav>\n'
+            '<body>\n<header>\n<nav><a href="index.html">State</a> <a href="results.html">Results</a> <a href="tokens.html">Tokens</a></nav>\n'
             f"<p>Built at {built}.</p>\n{group}</header>\n<main>\n<h1>{esc(title)}</h1>\n{body}</main>\n"
             f"{control}</body>\n</html>\n")
 
@@ -289,9 +312,9 @@ ROW_HEAD = ("Item", "Stage", "Status", "Rounds", "USD", "Hours")
 
 
 def row(item: dict) -> tuple:
-    """The id, stage, status, and the rounds, USD and hours against their limits."""
+    """The id, stage, derived state, and the rounds, USD and hours against their limits."""
     lim = item.get("limits") if isinstance(item.get("limits"), dict) else {}
-    return (item["_id"], item["stage"], item["status"],
+    return (item["_id"], item["stage"], item.get("_state", item["status"]),  # _state: set by build
             f"{_fmt(_number(item.get('rounds_used')), 'g')} / {_fmt(_number(lim.get('rounds')), 'g')}",
             f"{_fmt(usd_of(item))} / {_fmt(_number(lim.get('usd')), 'g')}",
             f"{_fmt(hours_of(item))} / {_fmt(_number(lim.get('hours')), 'g')}")
@@ -428,7 +451,7 @@ def waiting(item: dict, answer_url: str | None = None, reason=None, wb_host: str
     return out + f"<pre>{esc(text)}</pre>\n<p>This step is done off the page, at the host terminal.</p>\n"
 
 
-FEED = "owner-feed.json"  # optional, in the state home: any program of yours may write it (temp file, then rename)
+FEED = "owner-feed.json"  # in the state home; another program writes it (temp file, then rename)
 FEED_MAX = 1024 * 1024
 FEED_STEPS = 50
 
@@ -505,10 +528,17 @@ def pr_link(item: dict, fd: dict | None) -> str | None:
     return f'<a href="{esc(f"https://github.com/{m.group(1)}/{m.group(2)}/pull/{pr}")}">PR {pr}</a>'
 
 
-def owner(items: list[dict], fd: dict | None, answer_url: str | None, ado_url: str,
-          tz: dt.tzinfo, wb_host: str = "", wb_command: str = WB_COMMAND) -> tuple[str, str]:
-    """(the count line, the 4 sections of the owner's work)."""
-    by_id = {str(it["id"]): it for it in items}
+def by_hand(item: dict) -> str:
+    """The note of an item that wb record by-hand closed, for its Needs merge line."""
+    rec = item.get("records")
+    h = rec.get("by_hand") if isinstance(rec, dict) else None
+    note = h.get("note") if isinstance(h, dict) else None
+    return f" Closed by hand: {esc(note)}" if isinstance(note, str) else ""
+
+
+def lists(items: list[dict], fd: dict | None) -> tuple[list[dict], list[dict], list[dict], object]:
+    """(Needs your input, Needs merge, Queued, the sort key of rank), each list in rank order; waits.json reads
+    the same lists."""
     waits = [it for it in items if it["status"] == "waiting"]
     done = fd["done"] if fd else set()
     key = rank(waits, fd)
@@ -523,11 +553,19 @@ def owner(items: list[dict], fd: dict | None, answer_url: str | None, ado_url: s
     later = sorted((it for it in waits if held(it)), key=lambda it: key(it["id"]))
     merges = sorted((it for it in items if it["status"] == "ready" and it["id"] not in done),
                     key=lambda it: key(it["id"]))
+    return now, merges, later, key
+
+
+def owner(items: list[dict], fd: dict | None, answer_url: str | None, ado_url: str,
+          tz: dt.tzinfo, wb_host: str = "", wb_command: str = WB_COMMAND) -> tuple[str, str]:
+    """(the count line, the 4 sections of the owner's work)."""
+    by_id = {str(it["id"]): it for it in items}
+    now, merges, later, key = lists(items, fd)
     steps = sorted(fd["steps"], key=lambda s: key(s["id"])) if fd else []
     if fd is None:
         merge = "<p>No owner feed: merges are not known.</p>\n"
     elif merges:
-        merge = "<ul>\n" + "".join(f"<li>{item_id(it['id'], ado_url)}: {pr_link(it, fd) or 'No recorded PR.'}</li>\n"
+        merge = "<ul>\n" + "".join(f"<li>{item_id(it['id'], ado_url)}: {pr_link(it, fd) or 'No recorded PR.'}{by_hand(it)}</li>\n"
                                     for it in merges) + "</ul>\n"  # the id with no PR: the PR link comes after it
     else:
         merge = "<p>No item waits for a merge.</p>\n"
@@ -535,7 +573,7 @@ def owner(items: list[dict], fd: dict | None, answer_url: str | None, ado_url: s
                 "".join(waiting(it, answer_url, None, wb_host, wb_command) for it in now)
                 or "<p>No item needs your input.</p>\n"),
            card("Needs merge", merge),
-           card("Steps outside wb",
+           card("Needs Human interaction",
                 "<ul>\n" + "".join(f"<li>{by_id[s['id']]['_id'] if s['id'] in by_id else item_id(s['id'], ado_url)}: "
                                        f"{esc(s['text'])}</li>\n" for s in steps) + "</ul>\n"
                 if steps else "<p>No step outside wb.</p>\n"),
@@ -544,20 +582,246 @@ def owner(items: list[dict], fd: dict | None, answer_url: str | None, ado_url: s
                 or "<p>No queued wait.</p>\n")]
     tail = f"Owner feed written at {local_time(fd['written'], tz)}." if fd else "No owner feed."
     line = (f"<p>Needs your input: {len(now)}. Needs merge: {len(merges) if fd else 'not known'}."
-            f" Steps outside wb: {len(steps)}. Queued: {len(later)}. {tail}</p>\n")
+            f" Needs Human interaction: {len(steps)}. Queued: {len(later)}. {tail}</p>\n")
     return line, "".join(out)
+
+
+WAITS_HEAD = ("Item", "Status", "Waits for", "Who", "Blocked by", "Since", "Next")
+
+
+def waits_card(items: list[dict], ado_url: str, tz: dt.tzinfo, wb_command: str = WB_COMMAND) -> str:
+    """The details of each item whose state has them: all but running and merged; a command with wb_command."""
+    rows = []
+    for it in items:
+        ph = it["_phase"]
+        if ph["who"] is not None:
+            since = Html(local_time(ph["since"], tz)) if _time(ph["since"]) else NO_DATA
+            rows.append((item_id(it["id"], ado_url), ph["state"], ph["what"], ph["who"],
+                         ", ".join(f"#{b['id']} ({b['state']})" for b in ph["blockers"]) or "none", since,
+                         (ph["next"] or "none").replace(WB_COMMAND, wb_command, 1)))
+    return table(WAITS_HEAD, rows)
+
+
+USAGE_HEAD = ("Subscription", "5-hour used", "Weekly used", "Weekly resets",
+              "Quota hits (7 days)", "Steps (today / 7 days)", "Last sample")
+NO_USAGE = "<p>No usage samples yet.</p>\n"
+NOT_REPORTED = "not reported"
+_USAGE_KEYS = ("group", "time", "credential", "window", "used_percent", "resets_at", "error")
+
+
+def _valid_sample(s: dict) -> bool:
+    """True when s has the fields and types that the Usage card and usage._current/hits need."""
+    if not all(k in s for k in _USAGE_KEYS) or usage._time(s["time"]) is None:
+        return False
+    if s["resets_at"] is not None and not isinstance(s["resets_at"], str):
+        return False
+    if s["error"] is not None and not isinstance(s["error"], str):
+        return False
+    if s["error"]:
+        return True
+    if not isinstance(s["credential"], str) or not isinstance(s["window"], str):
+        return False
+    u = s["used_percent"]
+    if u is None:
+        return True
+    if usage._used(s) is None:
+        return False
+    try:
+        return math.isfinite(float(u))
+    except OverflowError:
+        return False
+
+
+def _count_items(items: list[dict]) -> list[dict]:
+    """The subset of items that usage.counts reads, safe on a hand-edited state."""
+    out = []
+    for it in items:
+        steps = []
+        for s in _steps(it) or []:
+            if isinstance(s.get("runner"), str) and isinstance(s.get("role"), str):
+                toks = s.get("tokens")
+                steps.append({**s, "tokens": {k: _number(toks.get(k)) or 0 for k in status.TOKENS}
+                              if isinstance(toks, dict) else {}})
+        out.append({"id": str(it["id"]), "steps": steps})
+    return out
+
+
+def usage_bar_class(pct: float) -> str:
+    """The CSS class of a usage bar for pct: 5 bands for <50, 50-74, 75-89, 90-99 and >=100."""
+    if pct >= 100:
+        return "bar-100"
+    if pct >= 90:
+        return "bar-90"
+    if pct >= 75:
+        return "bar-75"
+    if pct >= 50:
+        return "bar-50"
+    return "bar-0"
+
+
+def _usage_percent(w: dict | None):
+    if w is None or (used := usage._used(w)) is None:
+        return NOT_REPORTED
+    return Html(f'{esc(status.percent(used))} <span class="bar" aria-hidden="true">'
+                f'<span class="{usage_bar_class(used)}"></span></span>')
+
+
+def _usage_reset(w: dict | None, tz: dt.tzinfo):
+    if w is None or usage._used(w) is None or usage._local(w["resets_at"], tz) is None:
+        return NOT_REPORTED
+    return Html(local_time(w["resets_at"], tz))
+
+
+def usage_card(cfg: dict, items: list[dict], now_utc: dt.datetime, tz: dt.tzinfo) -> str:
+    """The Usage table of index.html from stored samples and step counts only (no probe, no CLI)."""
+    samples = [s for s in usage.read(cfg) if _valid_sample(s)]
+    if not samples:
+        return NO_USAGE
+    hit = usage.hits([s for s in samples if not s["error"]], now_utc)
+    steps = usage.counts(cfg, _count_items(items), tz)
+    today = now_utc.astimezone(tz).date()
+    rows = []
+    for group in usage.GROUPS:
+        mine = [s for s in samples if s["group"] == group]
+        if not mine:
+            continue
+        h7 = status.num(hit.get(group, {}).get(7, 0))
+        days = steps.get(group, {}).get("days", {})
+        week = sum(days.get(today - dt.timedelta(days=n), 0) for n in range(7))
+        st_txt = f"{status.num(days.get(today, 0))} / {status.num(week)}"
+        good = [s for s in mine if not s["error"]]
+        if not good:
+            err = None
+            for s in mine:
+                if err is None or usage._time(s["time"]) >= usage._time(err["time"]):
+                    err = s
+            rows.append((f"{group}: unavailable: {err['error']}", NOT_REPORTED, NOT_REPORTED, NOT_REPORTED,
+                         h7, st_txt, Html(local_time(err["time"], tz))))
+            continue
+        seen = list(dict.fromkeys(s["credential"] for s in good))
+        creds = ([c for c in usage.CLAUDE_CREDENTIALS if c in seen]
+                 + [c for c in seen if c not in usage.CLAUDE_CREDENTIALS]) if group == "claude" else seen
+        for cred in creds:
+            by_win = {}
+            for s in good:
+                if s["credential"] == cred:
+                    w = s["window"]
+                    if w not in by_win or usage._time(s["time"]) >= usage._time(by_win[w]["time"]):
+                        by_win[w] = s
+            w5 = usage._current(by_win["5h"], now_utc) if "5h" in by_win else None
+            ww = usage._current(by_win["weekly"], now_utc) if "weekly" in by_win else None
+            last = max(by_win.values(), key=lambda s: usage._time(s["time"]))
+            rows.append((f"{group} {cred}", _usage_percent(w5), _usage_percent(ww), _usage_reset(ww, tz),
+                         h7, st_txt, Html(local_time(last["time"], tz))))
+    return table(USAGE_HEAD, rows) if rows else NO_USAGE
+
+
+BOARD_HEAD = ("Item", "Title", "Stage", "Status", "State", "Batch", "Session", "On", "Tests", "Last event", "Flag")
+NO_BOARD = "<p>No active Mr Meeseeks work.</p>\n"
+BAD_BOARD = "<p>The [board] config is bad.</p>\n"
+PRESENTER_SVG = Path(__file__).parent / "static" / "board-presenter.svg"
+PRESENTER_ALT = "Presenter of the active work board"
+PRESENTER_MAX = 131072
+PNG_SIG = b"\x89PNG\r\n\x1a\n"
+
+
+def _read_presenter(path: str) -> tuple[str, bytes] | None:
+    """Read an owner presenter PNG or SVG up to PRESENTER_MAX bytes; None on any fallback case."""
+    if "\x00" in path:
+        return None
+    expanded = os.path.expanduser(path)
+    if not os.path.isabs(expanded):
+        return None
+    flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_BINARY", 0)
+    try:
+        fd = os.open(expanded, flags)
+    except (OSError, ValueError):
+        return None
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or not (0 < st.st_size <= PRESENTER_MAX):
+            return None
+        chunks: list[bytes] = []
+        total = 0
+        limit = PRESENTER_MAX + 1
+        while total < limit:
+            chunk = os.read(fd, limit - total)
+            if not chunk:
+                break
+            chunks.append(chunk)
+            total += len(chunk)
+    except OSError:
+        return None
+    finally:
+        os.close(fd)
+    raw = b"".join(chunks)
+    if not (0 < len(raw) <= PRESENTER_MAX):
+        return None
+    if raw.startswith(PNG_SIG):
+        return "image/png", raw
+    if os.path.basename(expanded).lower().endswith(".svg"):
+        return "image/svg+xml", raw
+    return None
+
+
+def _presenter_img(presenter_file: str | None = None) -> str:
+    """Inline base64 <img> of the presenter (owner file, else repository SVG); empty string when unavailable."""
+    found = _read_presenter(presenter_file) if presenter_file else None
+    if found is None:
+        try:
+            raw = PRESENTER_SVG.read_bytes()
+        except OSError:
+            return ""
+        if not raw:
+            return ""
+        media = "image/svg+xml"
+    else:
+        media, raw = found
+    b64 = base64.b64encode(raw).decode("ascii")
+    return f'<img class="board-presenter" src="data:{media};base64,{b64}" alt="{PRESENTER_ALT}">\n'
+
+
+def board_card(cfg: dict, items: list[dict], ado_url: str, tz: dt.tzinfo) -> str:
+    """The Active work card of index.html, read through board.snapshot with no writes."""
+    from wb import board  # lazy import: board imports pages at top level
+
+    try:
+        snap = board.snapshot(cfg, items, purge=False)
+    except UsageError:
+        return BAD_BOARD
+    img = _presenter_img(snap.get("presenter_file"))
+    if not snap["managed"]:
+        return f'<div class="board-body">\n<div class="board-table">\n{NO_BOARD}</div>\n{img}</div>\n'
+    flagged = sum(1 for m in snap["managed"] if m["flag"] is not None)
+    rows = []
+    for m in snap["managed"]:
+        f = m["flag"]
+        flag_cell = Html(f'<span class="flag {f["css"]}">{esc(f["label"])} ({esc(f["idle"])})</span>') if f else "-"
+        last_cell = Html(local_time(m["last"], tz)) if m["last"] else "-"
+        rows.append((item_id(m["id"], ado_url), m["title"], m["stage"], m["status"], m["state"],
+                     m["batch"], m["session"], m["on"], m["tests"], last_cell, flag_cell))
+    tail = "".join(
+        f"<p>Batch {esc(b['name'])}: items {esc(','.join(b['ids']))}, limit {esc(b['limit'])}, runs {esc(b['runs'])}</p>\n"
+        for b in snap["batches"]
+    ) + f"<p>Runs total: {esc(snap['total_runs'])}/{esc(snap['run_cap'])}</p>\n"
+    body = f'<div class="board-body">\n<div class="board-table">\n{table(BOARD_HEAD, rows)}</div>\n{img}</div>\n'
+    return f"<p>Flagged items: {flagged}</p>\n" + body + tail
 
 
 def index(items: list[dict], bad: int, built: str, answer_url: str | None = None, fd: dict | None = None,
           key: str | None = None, ado_url: str = "", tz: dt.tzinfo = dt.timezone.utc, rows: list = (),
-          wb_host: str = "", wb_command: str = WB_COMMAND) -> str:
+          wb_host: str = "", wb_command: str = WB_COMMAND, usage_body: str = NO_USAGE,
+          board_body: str = NO_BOARD) -> str:
     """rows: the (host, label, copy text) of pages.commands; with none, no Commands card."""
     line, sections = owner(items, fd, answer_url, ado_url, tz, wb_host, wb_command)
-    body = (f"<p>Items: {len(items) + bad}</p>\n" + line + sections
-            + card("Status", _count_list("status", _counts(items, "status", STATUSES), (_tile("unreadable", bad),)))
+    body = (f"<p>Items: {len(items) + bad}</p>\n"
+            + card("Active work", board_body)
+            + line + sections
+            + card("Status", _count_list("status", _counts(items, "_state", phase.STATES), (_tile("unreadable", bad),)))
             + card("Stage", _count_list("stage", _counts(items, "stage", STAGES)))
-            + "<p><code>running</code> means that the next step can start; it does not show a live process.</p>\n"
-              "<p><code>ready</code> does not show a merge.</p>\n"
+            + card("Usage", usage_body)
+            + card("Waits", waits_card(items, ado_url, tz, wb_command))
+            + "".join(f"<p><code>{esc(k)}</code>: {esc(v)}.</p>\n" for k, v in phase.MEANS.items())
             + (card("Commands", "<ul>\n" + "".join(f'<li><b class="host">{esc(h)}</b> {esc(label)} {copy(c)}</li>\n'
                                                      for h, label, c in rows) + "</ul>\n") if rows else ""))
     return page("Workbench state", built, body, key)
@@ -696,11 +960,16 @@ def key_figures(items: list[dict], now: dt.datetime) -> str:
     return '<ul class="tiles">\n' + "\n".join(tiles) + "\n</ul>\n"
 
 
-# Each graph: (items, the build time) -> its SVG in its box, then its table; a graph with no rows shows only None.
+# Each graph: (items, the build time) -> its SVGs, each in its box, then its table; a graph with no rows shows
+# only None.
+
+
+def _box(svg: str) -> str:
+    return f'<div class="chart-box">\n{svg}</div>\n'
 
 
 def _graph(svg: str, head: tuple, rows: list) -> str:
-    return (f'<div class="chart-box">\n{svg}</div>\n' if rows else "") + table(head, rows)
+    return (_box(svg) if rows else "") + table(head, rows)
 
 
 def _weeks(now: dt.datetime) -> list[str]:
@@ -738,11 +1007,16 @@ def _use(used, limit) -> tuple:
     return (None, NO_DATA) if pct is None or not math.isfinite(pct) else (pct / 100, f"{math.floor(pct)} %")
 
 
-def budget_use(items, now):
+def _latest(items: list[dict]) -> list[dict]:
+    """The 20 items with the latest last step end, newest first; an item with no end is left out."""
     ended = sorted(sorted(((e, it) for it in items if (e := last_end(it)) is not None),
                           key=lambda p: p[1]["_folder"].name), key=lambda p: p[0], reverse=True)[:20]
+    return [it for _, it in ended]
+
+
+def budget_use(items, now):
     rows, bars = [], []
-    for _, it in ended:
+    for it in _latest(items):
         lim = it.get("limits") if isinstance(it.get("limits"), dict) else {}
         used = {"USD": (usd_of(it), _number(lim.get("usd"))), "hours": (hours_of(it), _number(lim.get("hours")))}
         use = {k: _use(*v) for k, v in used.items()}
@@ -762,19 +1036,342 @@ def waits(items, now):
     return _graph(svg, ("Item", "Case", "Hours"), [(it["_id"], _case(it), _fmt(h)) for h, it in ages])
 
 
+def _hours(start: dt.datetime | None, end: dt.datetime | None):
+    return None if start is None or end is None else (end - start).total_seconds() / 3600
+
+
+def _records(item: dict) -> dict | None:
+    rec = item.get("records")
+    return rec if isinstance(rec, dict) else None
+
+
+def _dict(v) -> dict:
+    return v if isinstance(v, dict) else {}
+
+
+def _tier(item: dict) -> str:
+    return item["tier"] if isinstance(item.get("tier"), str) else NO_DATA
+
+
+def owner_wait(item: dict):
+    """The hours that the item waited for the owner, None with no records: each answer, and a merge by the owner,
+    adds its time minus the end of the last step that started before it; a gap below 0, or no such step, adds 0."""
+    rec = _records(item)
+    if rec is None:
+        return None
+    merge = _dict(rec.get("merge"))
+    answers = rec.get("answers") if isinstance(rec.get("answers"), list) else []
+    times = [_time(a.get("time")) for a in answers if isinstance(a, dict)]
+    times += [_time(merge.get("time"))] if merge.get("by") == "owner" else []
+    starts = [(_time(c.get("start")) or _time(c.get("end")), _time(c.get("end"))) for c in item["_counters"]]
+    total = 0.0
+    for t in filter(None, times):
+        before = [end for start, end in starts if start is not None and start <= t]
+        total += max(_hours(before[-1] if before else None, t) or 0.0, 0.0)
+    return total
+
+
+def lead_time(items, now):
+    shown = _latest([it for it in items if it["stage"] == "delivery"])
+    hours = [(it, (_hours_to_ready(it), _hours(_time(it["_counters"][0].get("start")),
+                                              _time(_dict(_dict(_records(it)).get("merge")).get("time"))),
+                   owner_wait(it))) for it in shown]
+    ready = [h[0] for _, h in hours if h[0] is not None]
+    svg = charts.dots("Lead time", "The hours of the 20 delivered items with the latest last step end, oldest first:"
+                      " to ready (the start of step 1 to the last step end), to merge, and the owner wait. The line"
+                      " marks the median hours to ready.", ["Hours to ready", "Hours to merge", "Owner wait"],
+                      [(it["id"], [(h, _fmt(h)) for h in hs]) for it, hs in reversed(hours)],
+                      statistics.median(ready) if ready else None)
+    return _graph(svg, ("Item", "Tier", "Hours to ready", "Hours to merge", "Owner wait"),
+                  [(it["_id"], _tier(it), *map(_fmt, hs)) for it, hs in hours])
+
+
+def spec_rounds(item: dict) -> int:
+    """The spec-check steps with a verdict, GO or QUESTIONS: a failed step has no outcome and is not a round."""
+    return sum(_dict(s.get("outcome")).get("verdict") in ("GO", "QUESTIONS") for s in _steps(item) or [])
+
+
+def rounds(items, now):
+    shown = [(it, spec_rounds(it), _number(it.get("rounds_used")))
+             for it in _latest([it for it in items if it["stage"] == "delivery"])]
+    svgs = (("Spec-check rounds", charts.bars(
+                "Spec-check rounds", "The spec-check rounds of the 20 delivered items with the latest last step"
+                " end, newest first.", [(it["id"], n, str(n)) for it, n, _ in shown])),
+            ("Rework rounds", charts.bars("Rework rounds", "The rework rounds of the same items; no bar with no data.",
+                                          [(it["id"], r, _fmt(r, "g")) for it, _, r in shown])))
+    # A visible caption above each chart: the 2 charts look alike, and an SVG title is only a tooltip.
+    return ("".join(f"<h3>{esc(c)}</h3>\n" + _box(svg) for c, svg in svgs) if shown else "") + table(
+        ("Item", "Tier", "Spec-check rounds", "Rework rounds"),
+        [(it["_id"], _tier(it), n, _fmt(r, "g")) for it, n, r in shown if n >= 3])
+
+
+def _name(v) -> str:
+    return v if isinstance(v, str) and v else NO_DATA
+
+
+def _names(keys) -> list[str]:
+    """In name order, no data last."""
+    return sorted(keys, key=lambda k: (k == NO_DATA, k))
+
+
+def model_and_cache_mix(items, now):
+    weeks = set(_weeks(now))
+    usd, tokens = {}, {r: [0, 0, 0, 0, 0] for r in ROLES}  # input with no cache tokens, the 3 others, all input
+    for it in items:
+        for c, role in zip(it["_counters"], roles(it)):
+            if _week(_time(c.get("end")), now.tzinfo) not in weeks:
+                continue
+            if (v := _number(c.get("usd"))) is not None:  # unpriced adds no USD
+                usd.setdefault(_name(c.get("model")), dict.fromkeys(ROLES, 0.0))[role] += v
+            n, read, write, out = (_number(c.get(f"{k}_tokens")) or 0 for k in ("input", "cache_read", "cache_write",
+                                                                                "output"))
+            codex = c.get("adapter") == "codex"  # codex input holds the cache tokens; claude input does not
+            for k, v in enumerate((max(n - read - write, 0) if codex else n, read, write, out,
+                                   n if codex else n + read + write)):
+                tokens[role][k] += v
+    share = {r: _use(t[1], t[4]) for r, t in tokens.items()}
+    models = _names(usd)
+    svgs = ([charts.stacked("USD by model and role", "The USD of the steps that ended in the last 12 ISO weeks, 1"
+                            " column for each model, stacked by role in the order of the legend.", list(ROLES),
+                            [(m, [(v, _fmt(v)) for v in usd[m].values()], _fmt(sum(usd[m].values()))) for m in models])]
+            if models else []) + [charts.bars("Cache-read share by role", "The cache-read tokens over all input"
+                                              " tokens of the same steps, by role.",
+                                              [(r, *share[r]) for r in ROLES], end=1.0)]
+    return "".join(map(_box, svgs)) + table(
+        ("Role", "Input", "Cache read", "Cache write", "Output", "Cache-read share"),
+        [(r, *(f"{v:,.0f}" for v in t[:4]), share[r][1]) for r, t in tokens.items()])
+
+
+HEALTH = ("OK", "not OK", "retried")
+
+
+def step_health(items, now):
+    weeks = set(_weeks(now))
+    counts, bad = {}, []
+    for it in items:
+        # each counters.json under its state step, which alone holds the stage, the role and the outcome
+        steps = [{**c, **s} for c, s in zip(it["_counters"], _steps(it) or [{}] * len(it["_counters"]))]
+        for s, after in zip(steps, steps[1:] + [{}]):
+            end = _time(s.get("end"))
+            if _week(end, now.tzinfo) not in weeks:
+                continue
+            retried = (s.get("outcome") is None and s.get("stage") is not None
+                       and (after.get("stage"), after.get("role")) == (s.get("stage"), s.get("role")))
+            runner = _name(s.get("runner"))
+            counts.setdefault(runner, dict.fromkeys(HEALTH, 0))[
+                "retried" if retried else "OK" if s.get("status") == "OK" else "not OK"] += 1
+            if s.get("status") != "OK":
+                bad.append((end, it["_folder"].name, _number(s.get("n")) or 0, it, runner, s))
+    bad.sort(key=lambda b: b[:3], reverse=True)
+    svg = charts.stacked("Step health", "The steps that ended in the last 12 ISO weeks, 1 column for each runner:"
+                         " OK, not OK, and retried (no outcome, and the next step has the same stage and role).",
+                         list(HEALTH), [(r, [(v, str(v)) for v in counts[r].values()], str(sum(counts[r].values())))
+                                        for r in _names(counts)])
+    return (_box(svg) if counts else "") + table(
+        ("Item", "Step", "Runner", "Status", "Last line"),
+        [(it["_id"], _fmt(_number(s.get("n")), "g"), runner, _name(s.get("status")),
+          str(s.get("last_line") or s.get("reason") or NO_DATA)[:200]) for *_, it, runner, s in bad[:20]])
+
+
+SEVERITIES = ("Critical", "High", "Medium", "Low")
+
+
+def findings_by_severity(items, now):
+    sums = {w: [0] * 5 for w in _weeks(now)}  # the gates, then the 4 severities
+    for it in items:
+        gates = _dict(_records(it)).get("gates")
+        for g in gates if isinstance(gates, list) else []:
+            if isinstance(g, dict) and (w := _week(_time(g.get("time")), now.tzinfo)) in sums:
+                review = _dict(g.get("review"))  # only the review: a second review is optional and finds the same
+                sums[w] = [sums[w][0] + 1, *(n + (_number(review.get(k.lower())) or 0)
+                                             for n, k in zip(sums[w][1:], SEVERITIES))]
+    rows = [(w, *(f"{n:g}" for n in v)) for w, v in sums.items()]
+    svg = charts.stacked("Findings by severity", "The findings of the code review of each gate recorded in each of"
+                         " the last 12 ISO weeks, stacked by severity in the order of the legend.", list(SEVERITIES),
+                         [(w, [(n, f"{n:g}") for n in sums[w][1:]], f"{sum(sums[w][1:]):g}") for w in sums])
+    return _graph(svg, ("Week", "Gates", *SEVERITIES), rows)
+
+
 GRAPHS = (("Delivered per week", delivered_per_week), ("USD per week by role", usd_per_week_by_role),
-          ("Budget use", budget_use), ("Waits", waits))
+          ("Budget use", budget_use), ("Waits", waits), ("Lead time", lead_time), ("Rounds", rounds),
+          ("Model and cache mix", model_and_cache_mix), ("Step health", step_health),
+          ("Findings by severity", findings_by_severity))
 
 
-def results(items: list[dict], now: dt.datetime, built: str, key: str | None = None) -> str:
-    """now: the build time in the local zone; built: the build time from local_time."""
+def _runs(item: dict, runner: str, role: str | None = None) -> bool:
+    """True when a step of the item, the open step too, ran on runner (of role, when given)."""
+    return any(s.get("runner") == runner and role in (None, s.get("role"))
+               for s in [*(_steps(item) or []), _dict(item.get("open_step"))])
+
+
+def _first(item: dict, role: str) -> dict | None:
+    """The first step of role with a verdict."""
+    return next((s for s in _steps(item) or [] if s.get("role") == role and _dict(s.get("outcome")).get("verdict")),
+                None)
+
+
+def first_pass(item: dict) -> bool:
+    """The first review is CLOSE with no [Medium] line, and the first second review has no critical, high or medium
+    finding (Low tier has none)."""
+    review, second = _first(item, "reviewer"), _first(item, "second-reviewer")
+    m = machine.CODE_REVIEW_LINE.fullmatch(str(second.get("last_line"))) if second else None
+    return (review["outcome"]["verdict"] == "CLOSE"
+            and not re.search(r"^\W*\[Medium\]", reply_text(review["run_folder"]) or "", re.M)
+            and not (m and any(int(n) for n in re.findall(r"[0-9]+", m.group(0))[1:4])))
+
+
+def mutants_of(item: dict) -> tuple[int, int] | None:
+    """(killed, total) of the first gate, else of the MUTANTS line of the first review; None with neither."""
+    gates = _dict(_records(item)).get("gates")
+    m = _dict(_dict(gates[0] if isinstance(gates, list) and gates else None).get("mutants"))
+    if _number(m.get("killed")) is not None and _number(m.get("total")):
+        return m["killed"], m["total"]
+    lines = (reply_text(_first(item, "reviewer")["run_folder"]) or "").splitlines()
+    found = [x for line in lines if (x := deliver.MUTANTS.fullmatch(line.strip()))]
+    return (int(found[-1].group(1)), int(found[-1].group(2))) if found else None
+
+
+def _share(k, n) -> str:
+    return f"{k:g} of {n:g}, {math.floor(k * 100 / n)} %" if n else NO_DATA
+
+
+BUILDERS_HEAD = ("Runner", "First builds", "READY builds", "Fallbacks", "First pass")
+
+
+def builders(items: list[dict]) -> str:
+    """1 row for each runner of a builder step: the items whose first build ran there, its READY builds that did not
+    fall back, its fallbacks, and the first pass of the reviewed items that it built (status.built_by)."""
+    rows = {}
+    for it in items:
+        steps = [s for s in _steps(it) or [] if isinstance(s, dict) and s.get("role") == "builder"]
+        for k, s in enumerate(steps):
+            r = rows.setdefault(str(s.get("runner")), [0, 0, 0, []])
+            r[0] += k == 0
+            r[1] += _dict(s.get("outcome")).get("verdict") == "READY" and not s.get("fallback")
+            r[2] += bool(s.get("fallback"))
+        by = status.built_by(steps)
+        if by is not None and _first(it, "reviewer"):
+            rows[str(by)][3].append(it)
+    return table(BUILDERS_HEAD, [(name, first, ready, falls, _share(sum(map(first_pass, done)), len(done)))
+                                 for name, (first, ready, falls, done) in sorted(rows.items())])
+
+
+TRIAL_HEAD = ("", "Items", "First pass", "Mean rework rounds", "Mutants killed", "Mean USD per item",
+              "Mean builder USD")
+
+
+def trial_row(name: str, group: list[dict], passed=first_pass) -> tuple:
+    """First pass (passed) and Mutants: the reviewed items; the means: the items at ready or delivery."""
+    reviewed = [it for it in group if _first(it, "reviewer")]
+    done = [it for it in group if it["status"] == "ready" or it["stage"] == "delivery"]
+    mutants = [m for it in reviewed if (m := mutants_of(it))]
+    builder = [v for it in done for s in _steps(it) or [] if s.get("role") == "builder"
+               and (v := _number(s.get("usd"))) is not None]
+    return (name, len(group), _share(sum(map(passed, reviewed)), len(reviewed)),
+            _fmt(_mean([r for it in done if (r := _number(it.get("rounds_used"))) is not None])),
+            _share(sum(k for k, _ in mutants), sum(n for _, n in mutants)),
+            _fmt(_mean([v for it in done if (v := usd_of(it)) is not None])), _fmt(_mean(builder)))
+
+
+def builder_trial(items: list[dict], personas: dict) -> str:
+    """The trial: each item with a builder step on small_runner; the baseline: the 20 latest delivered Small items
+    of the trial tiers with no step on it."""
+    small, cap = machine.small_runner(personas)
+    if not small:
+        return "<p>No trial.</p>\n"
+    trial = [it for it in items if _runs(it, small, "builder")]
+    base = _latest([it for it in items if it["stage"] == "delivery" and it.get("size") == "Small"
+                    and it.get("tier") in machine.TRIAL_TIERS and not _runs(it, small)])
+    return (f"<p>{esc(trial_line(trial, cap))}</p>\n"
+            + table(TRIAL_HEAD, [trial_row("Trial", trial), trial_row("Baseline", base)]))
+
+
+def trial_line(trial: list[dict], cap) -> str:
+    stop = machine.trial_stop(trial) if cap else None  # no cap: no stop
+    return (f"Stopped: {stop}" if stop else f"Open: {len(trial)} items, no cap" if not cap
+            else "Full" if len(trial) >= cap else f"Open: {len(trial)} of {cap}")
+
+
+def _first_build(item: dict) -> dict:
+    """The first builder step of the item, the open step too; {} with none."""
+    return next((s for s in [*(_steps(item) or []), _dict(item.get("open_step"))] if s.get("role") == "builder"), {})
+
+
+def low_builder_trial(items: list[dict], personas: dict) -> str:
+    """The Codex trial: each item whose first build ran on low_runner, and a fallback there is no first pass; the
+    baseline: the 20 latest delivered Low items with no build on it; then the count of the fallbacks."""
+    low, cap = machine.low_runner(personas)
+    if not low:
+        return "<p>No trial.</p>\n"
+    trial = [it for it in items if _first_build(it).get("runner") == low]
+    base = _latest([it for it in items if it["stage"] == "delivery" and it.get("tier") == "Low"
+                    and not _runs(it, low, "builder")])
+    rows = [trial_row("Trial", trial, lambda it: not _first_build(it).get("fallback") and first_pass(it)),
+            trial_row("Baseline", base)]
+    falls = sum(bool(_first_build(it).get("fallback")) for it in trial)
+    return f"<p>{esc(trial_line(trial, cap))}</p>\n" + table(TRIAL_HEAD, rows) + f"<p>Fallbacks: {falls}</p>\n"
+
+
+THIRD_HEAD = ("Item", "Head", "Result", "Last line or reason", "Seconds", "USD")
+
+
+def third_review(items: list[dict]) -> str:
+    """1 row for each third review, in item order and oldest first, and a sum row of the seconds and the dollars
+    at list price; they are never in the dollars of the item. No run: no card."""
+    runs = [(it, r) for it in items for r in third.runs(it["_folder"])]
+    rows = [(it["_id"], str(r.get("head"))[:7], r.get("status"),
+             (r.get("last_line") if r.get("status") == "done" else r.get("reason")) or "",
+             _fmt(_number(r.get("seconds")), ".1f"),
+             "unpriced" if r.get("usd") == "unpriced" else _fmt(_number(r.get("usd")), ".4f")) for it, r in runs]
+    if not rows:
+        return ""
+    total = {k: sum(_number(r.get(k)) or 0 for _, r in runs) for k in ("seconds", "usd")}
+    rows.append(("Sum", "", f"{len(runs)} runs", "", f"{total['seconds']:.1f}", f"{total['usd']:.4f}"))
+    return card("Third review", table(THIRD_HEAD, rows))
+
+
+def results(items: list[dict], now: dt.datetime, built: str, key: str | None = None,
+            personas: dict | None = None, summary: str = "") -> str:
+    """now: the build time in the local zone; built: the build time from local_time; personas: the role map, for
+    the builder trial; summary: the first card (wb/summary.py)."""
     groups = {}  # each group of MEASURES is 1 card, in order
     for g, measure in MEASURES:
         title, head, rows = measure(items, now)
         groups[g] = groups.get(g, "") + f"<h3>{esc(title)}</h3>\n" + table(head, rows)
-    body = [card("Key figures", key_figures(items, now)), *(card(h, graph(items, now)) for h, graph in GRAPHS),
-            *(card(g, part) for g, part in groups.items())]
+    body = [summary, card("Key figures", key_figures(items, now)), *(card(h, graph(items, now)) for h, graph in GRAPHS),
+            *(card(g, part) for g, part in groups.items()), card("Builders", builders(items)),
+            card("Low builder trial", low_builder_trial(items, personas or {})),
+            card("Builder trial", builder_trial(items, personas or {})), third_review(items)]
     return page("Workbench results", built, "".join(body), key)
+
+
+PESTER = "pester-state.json"  # in the state home: wb/pester.py writes it
+
+
+def waits_page(ps, url: str, built: str, key: str | None, tz: dt.tzinfo) -> str:
+    """The pile-up of the pester state, then its waits, oldest first, each with a form that posts its ref as the
+    qhash to url: Snooze 1 h (S) and Ack (K)."""
+    ws = ps.get("waits") if isinstance(ps, dict) else None
+    ws = sorted((w for w in ws.values() if isinstance(w, dict)), key=lambda w: str(w.get("start"))) \
+        if isinstance(ws, dict) else []
+    pile = ps.get("pileup") if isinstance(ps, dict) else None
+    body = ""
+    if isinstance(pile, dict):
+        since = local_time(pile["since"], tz) if _time(pile.get("since")) else esc(pile.get("since"))
+        refs = pile.get("refs") if isinstance(pile.get("refs"), list) else []
+        body += f"<h2>Pile-up</h2>\n<p>{len(refs)} waiting, since {since}.</p>\n"
+    body += "" if ws else "<p>No item waits.</p>\n"
+    for w in ws:
+        what = f"case {w.get('case')}" if w.get("kind") == "wait" else "In Review"
+        since = local_time(w["start"], tz) if _time(w.get("start")) else esc(w.get("start"))
+        body += (f"<h3>#{esc(w.get('item'))}: {esc(what)}</h3>\n<p>Waits since {since}.</p>\n"
+                 f'<form method="post" action="{esc(url)}">\n'
+                 f'<input type="hidden" name="id" value="{esc(w.get("item"))}">\n'
+                 f'<input type="hidden" name="qhash" value="{esc(w.get("key"))}">\n'
+                 '<label>Key <input type="password" name="key" required autocomplete="current-password"></label>\n'
+                 '<button type="submit" name="option" value="S">Snooze 1 h</button>\n'
+                 '<button type="submit" name="option" value="K">Ack</button>\n</form>\n')
+    return page("Waits", built, body, key)
 
 
 MARKER = ".wb-pages"  # each build lists its pages in this file
@@ -841,8 +1438,9 @@ def commands(rows) -> list[tuple[str, str, str]]:
     return out
 
 
-def build(cfg: dict, out: str, answer_url: str | None = None) -> None:
-    """Write the pages to out; a usage error leaves out as it was. answer_url: the target of the answer forms."""
+def build(cfg: dict, out: str, answer_url: str | None = None, personas: dict | None = None) -> None:
+    """Write the pages to out; a usage error leaves out as it was. answer_url: the target of the answer forms;
+    personas: the role map, for the builder trial."""
     if answer_url is not None and (not answer_url or urlsplit(answer_url).scheme not in ("", "http", "https")):
         raise UsageError(f"--answer-url must be an http, https or relative URL: {answer_url!r}")  # never javascript:
     conf = cfg.get("pages", {})  # a missing table or an empty key: no key, so no script
@@ -876,7 +1474,8 @@ def build(cfg: dict, out: str, answer_url: str | None = None) -> None:
     if dest.exists() and not ours(dest):
         raise UsageError(f"--out holds files that wb pages did not write: {dest}")
     built = _utc()
-    now, shown = _time(built).astimezone(tz), local_time(built, tz)
+    now_utc = _time(built)
+    now, shown = now_utc.astimezone(tz), local_time(built, tz)
     items, bad = read_items(home)
     if any(line is not None and not _copy_text(line)
            for line in (filled(it, wb_command) for it in items if it["status"] == "waiting")):
@@ -884,10 +1483,22 @@ def build(cfg: dict, out: str, answer_url: str | None = None) -> None:
     fd = feed(home)
     for it in items:
         it["_id"] = item_id(it["id"], ado_url, pr_link(it, fd))
+        it["_phase"] = phase.phase(cfg, it, items)
+        it["_state"] = it["_phase"]["state"]
+    usage_body = usage_card(cfg, items, now_utc, tz)
+    board_body = board_card(cfg, items, ado_url, tz)
+    from wb import summary  # here: wb/summary.py imports this module
+    summary_card, summary_pages = summary.summary(home, items, now, shown, theme_key)
     pages = {"index.html": index(items, bad, shown, answer_url, fd, theme_key, ado_url, tz, rows, wb_host,
-                                 wb_command),
-             "results.html": results(items, now, shown, theme_key)}
-    for kind, key, known in (("status", "status", STATUSES), ("stage", "stage", STAGES)):
+                                 wb_command, usage_body, board_body),
+             "results.html": results(items, now, shown, theme_key, personas, summary_card), **summary_pages}
+    if answer_url:
+        pages["waits.html"] = waits_page(_json(home / PESTER), answer_url, shown, theme_key, tz)
+    pages["waits.json"] = voice.waits_json(items, fd, home, built)
+    from wb import tokens  # here: tokens imports this module
+
+    pages["tokens.html"] = page("Tokens", shown, tokens.page_body(cfg, now_utc.date()), theme_key)
+    for kind, key, known in (("status", "_state", phase.STATES), ("stage", "stage", STAGES)):
         for name, n in _counts(items, key, known).items():
             if n:
                 rows = [row(it) for it in items if it[key] == name]

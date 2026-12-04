@@ -37,14 +37,17 @@ is not UTF-8 never matches a different file.
 
 from __future__ import annotations
 
+import json
 import os
 import re
 import stat
 import subprocess
 import sys
+import unicodedata
 from pathlib import Path
 
 from runner import ROOT
+from wb import baseline as known
 
 HIT = re.compile(r"MESSAGE:([0-9]+) (\S+)")
 # A build or rework step can write the .git of its work folder: each git call of
@@ -115,8 +118,9 @@ def _is_link(path) -> bool:
     return os.path.islink(path) or bool(junction and junction(path))
 
 
-def check_git(folder) -> str | None:
-    """None, or why the script runs no git command in the work folder."""
+def check_git(folder, env=None) -> str | None:
+    """None, or why the script runs no git command in the work folder. env: of the git call, None for the
+    caller's."""
     dot = Path(folder) / ".git"
     if _is_link(dot) or not dot.is_dir():
         return "the .git of the work folder is not a folder"
@@ -137,7 +141,7 @@ def check_git(folder) -> str | None:
         if rule:
             return "the .git of the work folder has an info/exclude rule, which a clone does not write"
     r = subprocess.run(["git", "config", "--file", str(dot / "config"), "--name-only", "--list", "--null"],
-                       capture_output=True, text=True, encoding="utf-8", errors="replace")
+                       capture_output=True, text=True, encoding="utf-8", errors="replace", env=env)
     if r.returncode != 0:
         return f"cannot read the git config of the work folder: {r.stderr.strip()}"
     # --null: a subsection can hold a space, so 1 key would split into 2 keys that a clone writes
@@ -165,6 +169,25 @@ def _paths(folder, *args: str, env=None) -> set[str]:
     return {os.fsdecode(p) for p in _git_bytes(folder, *args, env=env).split(b"\0")}
 
 
+class Place(str):
+    """The display text of a place, with the kind of its source (`ignored` or `tracked`) and its path as fields,
+    None for a place with no path. The baseline reads only the fields: a file name that starts with a prefix of
+    the display text is never read as another kind or path. A plain str (any text built from a Place) has no
+    fields, so the baseline accepts nothing there."""
+    kind: str | None = None
+    path: str | None = None
+
+    def __new__(cls, text: str, kind: str | None = None, path: str | None = None):
+        place = super().__new__(cls, text)
+        place.kind, place.path = kind, path
+        return place
+
+
+def _fields(place: str) -> tuple[str | None, str | None]:
+    """(the kind, the path) of a place: (None, None) for a plain str, as a commit message."""
+    return getattr(place, "kind", None), getattr(place, "path", None)
+
+
 def _walk(diff: list[str]):
     """For each line of a diff: (where it is, whether it is a line of a hunk).
 
@@ -175,13 +198,14 @@ def _walk(diff: list[str]):
         if line.startswith("diff --git "):
             header, path = True, None
         elif header and line.startswith("+++ "):
-            path = line[6:] if line.startswith("+++ b/") else None
+            # git ends the name with a TAB when it has a space; a name with a real TAB is quoted
+            path = line[6:].removesuffix("\t") if line.startswith("+++ b/") else None
         elif HUNK.match(line):
             header, new = False, int(HUNK.match(line).group(1))
         elif not header and line[:1] in ("+", "-", " "):
             body = True
             if path and line[:1] != "-":
-                where, new = f"{path}:{new}", new + 1
+                where, new = Place(f"{path}:{new}", "tracked", path), new + 1
         yield where, body
 
 
@@ -222,11 +246,12 @@ def _cache_form(parts: tuple[str, ...]) -> bool:
                for i, p in enumerate(parts[:-1]))
 
 
-def drop_caches(folder) -> None:
+def drop_caches(folder, env=None) -> None:
     """Remove each cache form that is not in HEAD or in the real index, then each cache folder that holds
     only empty folders, with them. No link is followed, and no removal enters the top .git or a nested git
-    folder. Raises OSError or GuardError: the item waits."""
-    keep = _paths(folder, "ls-tree", "-r", "-z", "--name-only", "HEAD") | _paths(folder, "ls-files", "-z")
+    folder. Raises OSError or GuardError: the item waits. env: of each git call, None for the caller's."""
+    keep = (_paths(folder, "ls-tree", "-r", "-z", "--name-only", "HEAD", env=env)
+            | _paths(folder, "ls-files", "-z", env=env))
     caches = []
     for root, dirs, files in os.walk(folder, onerror=_raise):  # os.walk enters a junction, never a link: both pruned
         if root != os.fspath(folder) and os.path.lexists(os.path.join(root, ".git")):
@@ -272,14 +297,15 @@ def _ignored(folder, held: set[str]) -> tuple[list[str], list[str]]:
                 with open(path, "rb") as f:
                     text = f.read().decode("utf-8", errors="replace").split("\n")
             lines += text
-            where += [f"an ignored file, {rel}:{k}" for k in range(1, len(text) + 1)]
+            where += [Place(f"an ignored file, {rel}:{k}", "ignored", rel) for k in range(1, len(text) + 1)]
     return lines, where
 
 
-def scan_text(folder, base: str, index: Path, extra: list[str]) -> tuple[list[str], list[str]]:
-    """(the lines to scan, where each line comes from). base: a commit or a ref."""
+def scan_text(folder, base: str, index: Path, extra: list[str], git_env=None) -> tuple[list[str], list[str]]:
+    """(the lines to scan, where each line comes from). base: a commit or a ref. git_env: the environment of each
+    git call, None for the caller's."""
     plain = ("--text", "--no-color", "--no-ext-diff", "--no-textconv")
-    env = {**os.environ, "GIT_INDEX_FILE": str(index)}
+    env = {**(os.environ if git_env is None else git_env), "GIT_INDEX_FILE": str(index)}
     index.unlink(missing_ok=True)
     try:  # a temporary index: the diff then holds the untracked files too
         _git(folder, "read-tree", "HEAD", env=env)  # a tracked file that .gitignore matches still shows
@@ -291,30 +317,42 @@ def scan_text(folder, base: str, index: Path, extra: list[str]) -> tuple[list[st
     ignored, ignored_where = _ignored(folder, held)
     # each commit of the push: a secret that a later commit removes still goes out;
     # a merge against each parent, else git log shows no patch for a merge; -m would obey log.diffMerges
-    patches = _git(folder, "log", "-p", "--diff-merges=separate", "--format=", *plain, f"{base}..HEAD").split("\n")
-    messages = _git(folder, "log", "--format=%B", f"{base}..HEAD").split("\n")
+    patches = _git(folder, "log", "-p", "--diff-merges=separate", "--format=", *plain, f"{base}..HEAD",
+                   env=git_env).split("\n")
+    messages = _git(folder, "log", "--format=%B", f"{base}..HEAD", env=git_env).split("\n")
     extra = [line for text in extra for line in text.split("\n")]  # 1 place for each line
     lines = _content(diff) + ignored + _content(patches) + messages + extra
-    where = (_places(diff) + ignored_where + [f"a commit, {p.replace('of the diff', 'of the commits')}" for p in _places(patches)]
+    where = (_places(diff) + ignored_where
+             + [Place(f"a commit, {p.replace('of the diff', 'of the commits')}", *_fields(p)) for p in _places(patches)]
              + ["a commit message"] * len(messages) + ["the pull request title or body"] * len(extra))
     return lines, where
 
 
-def scan(st: dict, item_dir: Path, extra: list[str] = ()) -> str | None:
-    """None when the scan is clean, else why the item waits."""
-    unsafe = check_git(st["work"]["folder"])
+def scan(st: dict, item_dir: Path, extra: list[str] = (), git_env=None, baseline: set | None = None) -> str | None:
+    """None when the scan is clean, else why the item waits. git_env: the environment of each git call, None for
+    the caller's (wb review-pr gives its own: no global or system config, whose filter the attributes of a pull
+    request could select). baseline: the entries of wb/baseline.py, None for none; a hit that 1 entry matches is
+    accepted. Each wait with hits writes guard.hits (line, place, class, kind and path of each hit not accepted)."""
+    hits_file = item_dir / "guard.hits"
+    try:
+        hits_file.unlink(missing_ok=True)  # an old list never names the lines of a new scan file
+    except OSError as e:
+        return f"the secret guard did not run: {e}"
+    unsafe = check_git(st["work"]["folder"], git_env)
     if unsafe:
         return f"the secret guard did not run: {unsafe}"
     base = (st.get("remote") or {}).get("base_sha")
     if not base:
         return "the secret guard did not run: no base commit is recorded"
     try:
-        drop_caches(st["work"]["folder"])  # a step that runs the tests leaves them; the push can not send them
-        lines, where = scan_text(st["work"]["folder"], base, item_dir / "guard.index", list(extra))
+        drop_caches(st["work"]["folder"], git_env)  # a step that runs the tests leaves them; the push can not send them
+        lines, where = scan_text(st["work"]["folder"], base, item_dir / "guard.index", list(extra), git_env)
     except (GuardError, OSError) as e:
         return f"the secret guard did not run: {e}"
     file = item_dir / "guard.txt"
-    file.write_bytes("\n".join(lines).replace("\0", " ").encode("utf-8"))  # a NUL makes grep skip the file
+    data = "\n".join(lines).replace("\0", " ").encode("utf-8")  # a NUL makes grep skip the file
+    file.write_bytes(data)
+    scanned = data.split(b"\n")  # the bytes of each line, as the baseline hashes them
     bash, why = find_bash()
     if bash is None:
         return f"the secret guard did not run: {why}"
@@ -324,10 +362,39 @@ def scan(st: dict, item_dir: Path, extra: list[str] = ()) -> str | None:
                            capture_output=True, text=True, encoding="utf-8", errors="replace", env=env)
     except OSError as e:
         return f"the secret guard did not run: {e}"
+    try:
+        (item_dir / "guard.err").write_text(r.stderr, encoding="utf-8")  # each scan: an old file never misleads
+    except OSError:
+        pass  # a note for the owner: a full disk does not change the verdict
     if r.returncode == 0:
         return None
-    hits = [f"{where[int(n) - 1] if 0 < int(n) <= len(where) else f'line {n}'} {cls}"
-            for n, cls in sorted(HIT.findall(r.stdout), key=lambda h: int(h[0]))]
-    if r.returncode == 1 and hits:
-        return f"the secret guard found {len(hits)} hits: {'; '.join(hits)} (scan file: {file})"
-    return f"the secret scan exited with code {r.returncode} (scan file: {file})"
+    found = [(int(n), where[int(n) - 1] if 0 < int(n) <= len(where) else Place(f"line {n}"), cls)
+             for n, cls in sorted(HIT.findall(r.stdout), key=lambda h: int(h[0]))]
+    if r.returncode == 1 and found:
+        new = [h for h in found if baseline is None or h[0] > len(scanned)
+               or not known.accepts(baseline, h[2], *_fields(h[1]), scanned[h[0] - 1])]
+        accepted = len(found) - len(new)
+        try:  # notes for the owner: a full disk does not change the verdict
+            if new:
+                hits_file.write_text("".join(json.dumps({"line": n, "place": p, "class": c,
+                                                         **dict(zip(("kind", "path"), _fields(p)))}) + "\n"
+                                             for n, p, c in new), encoding="utf-8")
+            else:
+                with open(item_dir / "guard.err", "a", encoding="utf-8") as f:
+                    f.write(f"NOTE: {accepted} known hits accepted by the baseline\n")
+        except OSError:
+            pass
+        if not new:
+            return None
+        count = f" ({accepted} known hits accepted)" if baseline is not None else ""
+        return (f"the secret guard found {len(new)} hits: {'; '.join(f'{p} {c}' for _, p, c in new)}{count}"
+                f" (scan file: {file})")
+    end = tail(r.stderr)
+    return f"the secret scan exited with code {r.returncode}{': ' + end if end else ''} (scan file: {file})"
+
+
+def tail(text: str) -> str:
+    """The last 3 lines of text that are not blank, each with no control character and cut at 200 characters,
+    joined with "; "."""
+    lines = ["".join(c for c in line if unicodedata.category(c)[0] != "C")[:200] for line in text.splitlines()]
+    return "; ".join([line for line in lines if line.strip()][-3:])

@@ -1,4 +1,4 @@
-"""The Codex adapter runs `codex exec --json` with only the
+"""the Codex adapter runs `codex exec --json` with only the
 permissions that the runner config states, and reads the final message and the
 token usage from the JSONL events.
 
@@ -9,6 +9,7 @@ synthetic JSONL fixture written for this item (tests/fixtures/runner/).
 from __future__ import annotations
 
 import json
+import sys
 
 import pytest
 
@@ -156,7 +157,7 @@ def test_unavailable_names_the_cli(tmp_path, monkeypatch):
 
 
 def test_unavailable_names_the_searched_path(tmp_path, monkeypatch):
-    """The reason keeps its first words and names the PATH it searched."""
+    """the reason keeps its first words and names the PATH it searched."""
     (tmp_path / "work").mkdir()
     (tmp_path / "echo.md").write_text(ECHO, encoding="utf-8")
     searched = str(tmp_path / "empty")
@@ -240,7 +241,126 @@ def test_wrong_type_is_a_usage_error_through_the_command(work, capsys, value):
     assert not (work / "cli-log.json").exists()
 
 
-def test_codex_writes_no_reply_file(work):
-    """Only an adapter that gives Reply.report writes reply.txt."""
+def test_codex_writes_reply_file(work):
+    """codex writes the last completed message to reply.txt."""
     assert run(work)["status"] == "OK"
-    assert not (work / "run" / "reply.txt").exists()
+    assert (work / "run" / "reply.txt").read_text(encoding="utf-8") == "I listed the folder.\n\nECHO: OK"
+
+
+# --- sandbox = "wrap", the Codex build in scripts/wrap-codex.sh write ---
+
+def codex_wrap(monkeypatch, tmp_path) -> str:
+    """A fake wrap named wrap-codex.sh (fake_wrap.py) that skips its mode and runs the rest."""
+    monkeypatch.setenv("FAKE_WRAP_LOG", str(tmp_path / "wrap-log.json"))
+    monkeypatch.setenv("FAKE_WRAP_SKIP", "1")
+    return runner_fakes._shim(tmp_path, "wrap-codex.sh", runner_fakes.FAKE_WRAP).as_posix()
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="the wrap is a Linux script")
+def test_wrap_sandbox_argv_has_no_s(work, monkeypatch):
+    c = run(work, table(sandbox="wrap", wrap=[codex_wrap(monkeypatch, work), "write"]))
+    assert c["status"] == "OK", c
+    folder = str((work / "work").resolve())
+    assert runner_fakes.logged(work)["argv"] == ["exec", "--json", "-C", folder, "--ephemeral", "--ignore-user-config",
+                                                 "--ignore-rules", "-m", "test-model-a", "-"]
+    assert runner_fakes.wrap_logged(work)["argv"][0] == "write"
+
+
+@pytest.mark.parametrize("wrap", [None, ["/x/wrap-neon.sh", "write"], ["/x/wrap-codex.sh", "read"],
+                                  ["/x/wrap-codex.sh"], ["/x/wrap-codex.sh", "write", "more"],
+                                  ["/x/not-wrap-codex.sh", "write"], "/x/wrap-codex.sh write"])
+def test_wrap_sandbox_needs_wrap_codex_write(work, wrap):
+    t = table(sandbox="wrap")
+    if wrap is not None:
+        t["wrap"] = wrap
+    with pytest.raises(UsageError, match="sandbox wrap needs wrap"):
+        run(work, t)
+    assert not (work / "cli-log.json").exists()
+    assert not (work / "run").exists()
+
+
+def test_the_2_old_sandboxes_take_any_wrap_and_keep_s():
+    for sandbox in ("read-only", "workspace-write"):
+        t = table(sandbox=sandbox, wrap=["/x/a-wrapper", "read"])
+        codex.validate("x", t)
+        argv = codex.argv(t, "codex", ROOT)
+        assert argv[argv.index("-s") + 1] == sandbox
+
+
+def test_nested_log_name():
+    assert codex.NESTED_LOG == ".wb-nested.jsonl"
+
+
+@pytest.mark.parametrize("sandbox", ["read-only", "workspace-write"])
+def test_wrap_codex_with_an_old_sandbox_is_a_usage_error(work, sandbox):
+    """Code review of the builder: the wrap turns Codex's sandbox off, so -s read-only there would only look safe."""
+    with pytest.raises(UsageError, match="wrap-codex.sh turns off Codex's sandbox"):
+        run(work, table(sandbox=sandbox, wrap=["/x/wrap-codex.sh", "write"]))
+    assert not (work / "cli-log.json").exists()
+
+
+# --- a Codex quota stop ---
+
+def jsonl(*events) -> str:
+    return "\n".join(json.dumps(e) for e in events) + "\n"
+
+
+def test_quota_a_turn_failed_with_a_usage_limit_sets_reply_quota():
+    msg = "You've hit your usage limit. Try again later."
+    reply = codex.parse(jsonl({"type": "turn.started"}, {"type": "turn.failed", "error": {"message": f"  {msg}  "}}),
+                        table())
+    assert reply.quota == msg
+
+
+def test_quota_a_top_level_error_with_usage_limit_reached_sets_reply_quota():
+    reply = codex.parse(jsonl({"type": "error", "message": "error code: usage_limit_reached"}), table())
+    assert reply.quota == "error code: usage_limit_reached"
+
+
+@pytest.mark.parametrize("text", ["Insufficient_Quota", "Quota Exceeded for the account"])
+def test_quota_the_other_forms_any_case(text):
+    assert codex.parse(jsonl({"type": "turn.failed", "error": {"message": text}}), table()).quota == text
+
+
+def test_quota_text_is_at_most_300_characters():
+    msg = "usage limit " + "x" * 400
+    assert codex.parse(jsonl({"type": "turn.failed", "error": msg}), table()).quota == msg[:300]
+
+
+def test_quota_a_matching_stderr_line_sets_reply_quota_through_check_quota():
+    reply = codex.parse(jsonl({"type": "turn.failed", "error": {"message": "exit"}}), table())
+    assert reply.quota is None
+    codex.check_quota(reply, "starting\n  ERROR: You've hit your usage limit.  \nquota exceeded\nbye\n", [{"quota": True}])
+    assert reply.quota == "ERROR: You've hit your usage limit."
+
+
+def test_quota_check_quota_keeps_the_stream_quota_and_ignores_nested():
+    reply = codex.parse(jsonl({"type": "turn.failed", "error": {"message": "insufficient_quota"}}), table())
+    codex.check_quota(reply, "quota exceeded on stderr\n", [])
+    assert reply.quota == "insufficient_quota"
+    other = codex.parse(jsonl({"type": "turn.failed", "error": {"message": "exit"}}), table())
+    codex.check_quota(other, "no match\n", [{"quota": True}])
+    assert other.quota is None
+
+
+def test_quota_an_error_item_or_a_command_output_or_a_message_with_usage_limit_is_no_quota_stop():
+    reply = codex.parse(jsonl(
+        {"type": "item.completed", "item": {"id": "e1", "type": "error", "message": "usage limit: retrying"}},
+        {"type": "item.completed", "item": {"id": "c1", "type": "command_execution", "exit_code": 0,
+                                            "aggregated_output": "QUOTA = usage limit|insufficient_quota"}},
+        {"type": "item.completed", "item": {"id": "m1", "type": "agent_message", "text": "a usage limit test"}},
+        {"type": "turn.completed", "usage": {"input_tokens": 1, "output_tokens": 1}}), table())
+    assert reply.quota is None
+
+
+def test_quota_a_turn_failed_with_another_error_is_no_quota_stop():
+    reply = codex.parse(jsonl({"type": "error", "message": "stream disconnected before completion"},
+                              {"type": "turn.failed", "error": {"message": "stream disconnected"}}), table())
+    assert reply.quota is None and reply.error == "stream disconnected"
+
+
+def test_quota_a_quota_stop_through_the_step_is_failed(work, monkeypatch):
+    runner_fakes.output(monkeypatch, work, jsonl({"type": "turn.failed", "error": {"message": "usage limit reached"}}))
+    monkeypatch.setenv("FAKE_CLI_EXIT", "1")
+    c = run(work)
+    assert (c["status"], c["reason"]) == ("FAILED", "quota stop: usage limit reached")

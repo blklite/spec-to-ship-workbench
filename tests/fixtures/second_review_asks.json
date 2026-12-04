@@ -1,0 +1,423 @@
+{
+ "source": {
+  "repo": "example-owner/example-repo",
+  "sha": "6d9894b2",
+  "file": "workbench/delivery_check.py",
+  "function": "spec_asks",
+  "tests": "workbench/tests/test_delivery_check.py ASK_TEXTS and NO_ASK_TEXTS"
+ },
+ "rule": {
+  "CODE_SPAN": "(?<!`)(`+)(?!`)[^\\n]*?(?<!`)\\1(?!`)",
+  "SENTENCE_END": "\\n|(?<=[.;])\\s",
+  "ASKS": "(?:codex|\\bsecond\\b)[^.;]*review|review[^.;]*(?:codex|\\bsecond[- ]model\\b)",
+  "ASKS_flags": "re.I",
+  "NOT_AN_ASK": [
+   "optional",
+   "not used",
+   "does not use",
+   "not required",
+   "not needed"
+  ],
+  "REVIEW_WORDS": "\\b(?:codex|(?:codex\\s+)?second(?:[- ]model)?)\\s+review",
+  "CLAUSE_END": "\\s*(?:\\([^)]*\\))?(?=\\s*(?:[.,;]|$))",
+  "SAYS_NO": "\\bno\\s+\\b(?:codex|(?:codex\\s+)?second(?:[- ]model)?)\\s+review\\s*(?:\\([^)]*\\))?(?=\\s*(?:[.,;]|$))|\\b(?:codex|(?:codex\\s+)?second(?:[- ]model)?)\\s+review\\s*:\\s*(?:no|none)\\s*(?:\\([^)]*\\))?(?=\\s*(?:[.,;]|$))",
+  "SAYS_NO_flags": "re.I",
+  "spec_asks": "sentences = SENTENCE_END.split(CODE_SPAN.sub(\"\", checks)); return any(ASKS.search(SAYS_NO.sub(\";\", s)) and not any(w in s.lower() for w in NOT_AN_ASK) for s in sentences)"
+ },
+ "cases": [
+  {
+   "name": "real: the second-model review",
+   "text": "- The reviewer's review with a mutation probe, and the second-model review.\n",
+   "asks": true
+  },
+  {
+   "name": "real: this item uses it",
+   "text": "- The Codex second review: this item uses it, because the tables guard the secret masker.\n",
+   "asks": true
+  },
+  {
+   "name": "real: after a ;, then a code span",
+   "text": "- The review by a separate reviewer agent; the second-model review (`workbench/second_review.py`).\n",
+   "asks": true
+  },
+  {
+   "name": "review, then codex",
+   "text": "- A review by Codex.\n",
+   "asks": true
+  },
+  {
+   "name": "SECOND REVIEW in capitals",
+   "text": "- SECOND REVIEW at head.\n",
+   "asks": true
+  },
+  {
+   "name": "the negative word in another sentence",
+   "text": "- The blind suite is optional. The second review runs.\n",
+   "asks": true
+  },
+  {
+   "name": "the negative word on another line",
+   "text": "- Screenshots: not required\n- The Codex second review\n",
+   "asks": true
+  },
+  {
+   "name": "a stray backtick on the line before",
+   "text": "- A ` stray.\n- The second-model review.\n- `x` ok.\n",
+   "asks": true
+  },
+  {
+   "name": "a word with no inside",
+   "text": "- The Codex second review runs at a known head.\n",
+   "asks": true
+  },
+  {
+   "name": "a no after a yes",
+   "text": "- Codex second review: yes, and no blind suite.\n",
+   "asks": true
+  },
+  {
+   "name": "a no before other words",
+   "text": "- No blind suite, but the Codex second review runs.\n",
+   "asks": true
+  },
+  {
+   "name": "nothing after the colon",
+   "text": "- Codex second review: nothing waived.\n",
+   "asks": true
+  },
+  {
+   "name": "a word that ends in no",
+   "text": "- The Reno second review runs.\n",
+   "asks": true
+  },
+  {
+   "name": "No before reviewer",
+   "text": "- No second reviewer is assigned, but the Codex review must run.\n",
+   "asks": true
+  },
+  {
+   "name": "a word that ends in second",
+   "text": "- The millisecond review: no delay, and the Codex review must run.\n",
+   "asks": true
+  },
+  {
+   "name": "a word that ends in second, no then a comma",
+   "text": "- The millisecond review: no, but the Codex review must run.\n",
+   "asks": true
+  },
+  {
+   "name": "none of its findings",
+   "text": "- Codex second review: none of its findings above Low may stay open.\n",
+   "asks": true
+  },
+  {
+   "name": "No before a review finding",
+   "text": "- Merge with no second review finding open.\n",
+   "asks": true
+  },
+  {
+   "name": "real: round 3, Medium",
+   "text": "- The builder's mutation probe and code review; a separate reviewer with a probe. Codex second review: yes. Blind suite: no.\n",
+   "asks": true
+  },
+  {
+   "name": "a no form, then an ask in the same sentence",
+   "text": "- Codex second review: no, but the Codex review runs at High.\n",
+   "asks": true
+  },
+  {
+   "name": "an ask after a no form",
+   "text": "- No Codex review, but Codex second review: yes.\n",
+   "asks": true
+  },
+  {
+   "name": "a word that ends in no, then the end",
+   "text": "- The Reno second review.\n",
+   "asks": true
+  },
+  {
+   "name": "review, then second model",
+   "text": "- A review by a second model: yes.\n",
+   "asks": true
+  },
+  {
+   "name": "review, then second-model",
+   "text": "- A review by a second-model reviewer.\n",
+   "asks": true
+  },
+  {
+   "name": "a span of 2 backticks",
+   "text": "- Codex second review: yes (the flag ``optional`` is off).\n",
+   "asks": true
+  },
+  {
+   "name": "a run of 1 inside a span of 2",
+   "text": "- Codex second review: yes (``optional ` x``).\n",
+   "asks": true
+  },
+  {
+   "name": "real: optional, and does not use",
+   "text": "- The Codex second review is optional at Low tier, and this item does not use it.\n",
+   "asks": false
+  },
+  {
+   "name": "real: optional",
+   "text": "- The second-model review is optional at Low tier.\n",
+   "asks": false
+  },
+  {
+   "name": "real: by Codex, optional",
+   "text": "- The second review by Codex is optional at Low.\n",
+   "asks": false
+  },
+  {
+   "name": "real: not used",
+   "text": "- Codex second review: not used.\n",
+   "asks": false
+  },
+  {
+   "name": "real: no review named",
+   "text": "- The existing tests and the new tests.\n- A separate reviewer with a mutation probe.\n- `scripts/host_test.sh <head>` passes.\n",
+   "asks": false
+  },
+  {
+   "name": "only does not use",
+   "text": "- The second-model review: this item does not use it.\n",
+   "asks": false
+  },
+  {
+   "name": "only not required",
+   "text": "- Codex second review: not required.\n",
+   "asks": false
+  },
+  {
+   "name": "Not Used in capitals",
+   "text": "- Codex second review: Not Used.\n",
+   "asks": false
+  },
+  {
+   "name": "only a code span names it",
+   "text": "- The test `test_second_review_runs` passes.\n",
+   "asks": false
+  },
+  {
+   "name": "a . between",
+   "text": "- The second suite (ADO.42) has a review by a person.\n",
+   "asks": false
+  },
+  {
+   "name": "a line end between",
+   "text": "- The second suite\n- A review by a person\n",
+   "asks": false
+  },
+  {
+   "name": "real: no after the colon",
+   "text": "- Second-model review: no (Low tier, ruling above).\n",
+   "asks": false
+  },
+  {
+   "name": "No before the words",
+   "text": "- No second-model review.\n",
+   "asks": false
+  },
+  {
+   "name": "No before Codex",
+   "text": "- No Codex second review.\n",
+   "asks": false
+  },
+  {
+   "name": "NO in capitals after the colon",
+   "text": "- Codex second review: NO.\n",
+   "asks": false
+  },
+  {
+   "name": "none after the colon",
+   "text": "- Second review: none.\n",
+   "asks": false
+  },
+  {
+   "name": "only not needed",
+   "text": "- Second-model review: not needed.\n",
+   "asks": false
+  },
+  {
+   "name": "Codex review, no after the colon",
+   "text": "- Codex review: no.\n",
+   "asks": false
+  },
+  {
+   "name": "No before Codex review",
+   "text": "- No Codex review.\n",
+   "asks": false
+  },
+  {
+   "name": "No, then 2 spaces before second",
+   "text": "- No Codex  second review.\n",
+   "asks": false
+  },
+  {
+   "name": "a space before the colon",
+   "text": "- Second review : no.\n",
+   "asks": false
+  },
+  {
+   "name": "second model with a space",
+   "text": "- No second model review.\n",
+   "asks": false
+  },
+  {
+   "name": "none, then a comma",
+   "text": "- Codex second review: none, at Low tier.\n",
+   "asks": false
+  },
+  {
+   "name": "real: round 3, Low",
+   "text": "- A separate reviewer with a mutation probe. Codex second review: not used. Blind suite: no.\n",
+   "asks": false
+  },
+  {
+   "name": "2 no forms",
+   "text": "- No Codex review, no second review.\n",
+   "asks": false
+  },
+  {
+   "name": "a remark that names the review",
+   "text": "- Second-model review: no (a Codex review is for Medium).\n",
+   "asks": false
+  },
+  {
+   "name": "no at the end, no .",
+   "text": "- Codex second review: no\n",
+   "asks": false
+  },
+  {
+   "name": "no, then a ;",
+   "text": "- Codex review: no; blind suite: yes.\n",
+   "asks": false
+  },
+  {
+   "name": "words on 2 sides of a no form",
+   "text": "- Codex: no second review, and the reviewer review runs.\n",
+   "asks": false
+  },
+  {
+   "name": "second, then review after the cut",
+   "text": "- Second suite: no Codex review, and a review by a person.\n",
+   "asks": false
+  },
+  {
+   "name": "review, then codex after the cut",
+   "text": "- The review: no Codex review, Codex runs only at Medium.\n",
+   "asks": false
+  },
+  {
+   "name": "2 no forms, then words on 2 sides",
+   "text": "- No Codex review, Codex: no second review, and the reviewer review runs.\n",
+   "asks": false
+  },
+  {
+   "name": "seconds",
+   "text": "- The tests take 2 seconds, and the review is by a person.\n",
+   "asks": false
+  },
+  {
+   "name": "millisecond",
+   "text": "- A millisecond timer and a review by a person.\n",
+   "asks": false
+  },
+  {
+   "name": "review, then second with no model",
+   "text": "- A review of the second suite.\n",
+   "asks": false
+  },
+  {
+   "name": "optional after a span of 2",
+   "text": "- Codex second review: ``x`` is optional.\n",
+   "asks": false
+  },
+  {
+   "name": "optional after a run with no close",
+   "text": "- Codex second review: `` optional.\n",
+   "asks": false
+  },
+  {
+   "name": "review, then second modeller",
+   "text": "- A review by the second modeller.\n",
+   "asks": false
+  },
+  {
+   "name": "a run of 1, then a run of 3",
+   "text": "- Codex second review: yes (`optional```).\n",
+   "asks": false
+  },
+  {
+   "name": "a run of 2, then a run of 1",
+   "text": "- Codex second review: yes (``optional`).\n",
+   "asks": false
+  },
+  {
+   "name": "767g real spec",
+   "text": "- Builder self-check; a reviewer who checks 3 facts of the document against their sources. Codex second review.\n",
+   "asks": true
+  },
+  {
+   "name": "medium real spec",
+   "text": "- Builder self-check and code review; a reviewer with a mutation probe. Codex second review.\n",
+   "asks": true
+  },
+  {
+   "name": "no checks words",
+   "text": "- `npm test` passes on buildhost.\n",
+   "asks": false
+  }
+ ],
+ "note": "Each text is the Checks text of a spec (the lines under ## Checks). Cases that test the section cut (spec_checks) are left out: wb reads the Checks text with its own section rule.",
+ "spec_cases": [
+  {
+   "name": "inline triple span then ask",
+   "spec": "# X\n\n**Work item:** .\n\n## Checks\n```pytest``` passes.\n- Codex second review.\n",
+   "asks": true
+  },
+  {
+   "name": "4-backtick fence with a heading inside",
+   "spec": "# X\n\n**Work item:** .\n\n## Checks\n````md\n```\n## X\n````\n- Codex second review.\n",
+   "asks": false
+  },
+  {
+   "name": "ask after the Checks section",
+   "spec": "# X\n\n**Work item:** .\n\n## Checks\n- npm test passes.\n\n## Delivery\n- Codex second review.\n",
+   "asks": false
+  },
+  {
+   "name": "ask in a second Checks section",
+   "spec": "# X\n\n**Work item:** .\n\n## Checks\n- npm test passes.\n## Other\nx\n## Checks\n- Codex second review.\n",
+   "asks": true
+  },
+  {
+   "name": "Checksums is not Checks",
+   "spec": "# X\n\n**Work item:** .\n\n## Checksums\n- Codex second review.\n## Checks\n- npm test passes.\n",
+   "asks": false
+  },
+  {
+   "name": "heading inside a fence still cuts",
+   "spec": "# X\n\n**Work item:** .\n\n## Checks\n```\n## Notes\n```\n- Codex second review.\n",
+   "asks": false
+  },
+  {
+   "name": "CRLF line ends",
+   "spec": "# X\n\n**Work item:** .\n\n## Checks\r\n- Builder self-check.\r\n- Codex second review.\r\n",
+   "asks": true
+  },
+  {
+   "name": "empty Checks section",
+   "spec": "# X\n\n**Work item:** .\n\n## Checks\n## Delivery\n- Codex second review.\n",
+   "asks": false
+  },
+  {
+   "name": "ask in Checks with no other section",
+   "spec": "# X\n\n**Work item:** .\n\n## Checks\n- Builder self-check and code review; a reviewer with a mutation probe. Codex second review.\n",
+   "asks": true
+  }
+ ],
+ "spec_cases_note": "Whole specs: the answer of spec_asks(spec_checks(path, 1)) of the gate at 6d9894b2. The gate has no fence rule: every line that starts with \"## \" starts a section, and each \"## Checks\" section (not \"## Checksums\") is read; lines split at \\n only, with a trailing \\r removed."
+}

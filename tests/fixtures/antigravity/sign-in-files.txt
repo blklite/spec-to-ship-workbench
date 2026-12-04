@@ -1,0 +1,3 @@
+# The 2 sign-in files of the Antigravity CLI, relative to its HOME (names only; mode 600 each).
+.gemini/antigravity-cli/antigravity-oauth-token
+.config/antigravity/credential-user-scope

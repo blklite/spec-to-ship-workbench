@@ -5,10 +5,14 @@ lines after the offset in notify-state.json, and sends each push as 1 JSON objec
 "tags", "click"} on the stdin of notify.command (no shell, 60 s), then saves the state: a failed send keeps the
 cursor. Needs you (a wait, a stop, a High tier ready): 1 high push for each item and key (else kind), and 1
 reminder after notify.remind_hours while state.json still shows it; a line whose event time or run time is in
-the quiet hours is held for the next digest. FYI (each other kind): 1 low push of the lines at most each
-notify.fyi_minutes. A digest at each slot of notify.digests, in pages.time_zone. Nothing goes out in the quiet
-hours: each send passes the 1 check of push, and a reminder, an FYI or a digest waits for their end. The first run
-starts at the end of the file and marks the slots that passed.
+the quiet hours is held for the next digest. FYI (each other kind, as ado_failed and value_check, except step_start,
+step_end, answer, rework, escaped_defect, ado_held, owner_purged, value, spec_answer, ask, gate, wait_end, deploy, live and ado_state,
+which are skipped): 1 low push of the lines at most each notify.fyi_minutes. A digest at each slot of notify.digests, in pages.time_zone. Nothing goes out in the quiet
+hours: each send passes the 1 check of push, and a reminder, an FYI, a digest or the weekly token push of
+wb/tokens.py waits for their end. The first run
+starts at the end of the file and marks the slots that passed. With pester.enabled true, wb pester pushes the
+waits: from the offset of its first run, a wait line and a High tier ready line get no push, no reminder and no
+FYI line here; a bad [pester] value is a usage error of notify too.
 """
 
 from __future__ import annotations
@@ -19,14 +23,21 @@ import math
 import os
 import re
 import subprocess
+import sys
+from decimal import Decimal
 
 from runner import UsageError
-from wb import events, pages, state
+from wb import events, pages, runcost, spec_answer, state
 
 STATE = "notify-state.json"
 HM = r"([01][0-9]|2[0-3]):[0-5][0-9]"
 SECONDS = 60
 MAX_LINES = 20
+TOKENS_LINE = "Tokens today: input {input}, output {output}, cache-read {cache_read}, cache-write {cache_write}"
+TOKENS_FIELDS = {"input", "output", "cache_read", "cache_write"}
+QUIET_KINDS = frozenset({"step_start", "step_end", "answer", "rework", "escaped_defect", "ado_held", "owner_purged",
+                         "value", "gate", "wait_end", "deploy", "live", "ado_state", "tier_raise",
+                         "spec_answer", "ask"})
 
 
 class Busy(Exception):
@@ -108,19 +119,36 @@ def still_open(cfg: dict, entry: dict) -> bool:
     return entry["kind"] == "ready" and st["status"] == "ready" and not st["records"].get("merge")
 
 
+def _tokens_line(conf: dict) -> str:
+    """The configured notify.tokens_line, else the default with a warning on stderr."""
+    v = conf.get("tokens_line", TOKENS_LINE)
+    if (isinstance(v, str) and v.strip() and "\n" not in v and "\r" not in v
+            and spec_answer._fields(v) == TOKENS_FIELDS):
+        try:
+            v.format(**dict.fromkeys(TOKENS_FIELDS, "1,000"))
+            return v
+        except (ValueError, KeyError, IndexError, AttributeError, TypeError):
+            pass
+    print("wb: notify.tokens_line needs exactly the placeholders of its default: the default is used", file=sys.stderr)
+    return TOKENS_LINE
+
+
 def digest(cfg: dict, conf: dict, ns: dict, local: dt.datetime) -> str:
     home = state.home(cfg)
     items = pages.read_items(home)[0] if home.is_dir() else []
     waiting = sorted({it["id"] for it in items if it["status"] == "waiting"} | set(ns["held"]))
-    spend = sum(v for it in items for c in it["_counters"]
-                if (t := pages._time(c.get("end"))) and t.astimezone(conf["zone"]).date() == local.date()
-                and (v := pages._number(c.get("usd"))) is not None)
+    today = [c for it in items for c in it["_counters"]
+             if (t := pages._time(c.get("end"))) and t.astimezone(conf["zone"]).date() == local.date()]
+    spend = sum(v for c in today if (v := pages._number(c.get("usd"))) is not None)
+    sums = {name: runcost._sep(sum((Decimal(str(v)) for c in today if runcost._num(v := c.get(key))), Decimal(0)))
+            for name, key in zip(("input", "output", "cache_read", "cache_write"), runcost.TOKENS)}
     ids = f" ({', '.join('#' + i for i in waiting)})" if waiting else ""
-    return "\n".join([f"Building: {sum(it['status'] == 'running' for it in items)}",
-                      f"Waiting for you: {len(waiting)}{ids}",
-                      f"Merged since the last digest: {ns['merged']}",
+    return "\n".join([f"Building: {sum(it['status'] == 'running' for it in items):,}",
+                      f"Waiting for you: {len(waiting):,}{ids}",
+                      f"Merged since the last digest: {ns['merged']:,}",
                       "Merged but not live: not known",
-                      f"Step spend today: ${spend:.2f}"])
+                      f"Step spend today: ${spend:,.2f}",
+                      _tokens_line(conf).format(**sums)])
 
 
 def clock() -> dt.datetime:
@@ -132,10 +160,24 @@ def run(cfg: dict, now: dt.datetime | None = None) -> tuple[int, int, int]:
     """(sent, held, skipped) of 1 run; Busy when another run holds notify.flock, Failed when a push or the state
     home fails."""
     conf = settings(cfg)
+    from wb import tokens  # here: tokens imports this module
+
+    tokens.settings(cfg)  # a bad [tokens] value stops notify before any send, as a bad [pester] does
+    if isinstance(cfg.get("pester"), dict) and cfg["pester"].get("enabled") is True:
+        from wb import pester  # here: pester imports notify
+
+        pester.settings(cfg)  # a bad [pester] stops notify too, so that no wait goes with no push
+        conf["pester_state"] = pester.STATE
+    return locked(cfg, "notify.flock", lambda: _run(cfg, conf, now or clock()))
+
+
+def locked(cfg: dict, name: str, fn):
+    """fn() under the OS lock on the file name of the state home: Busy when another run holds it, Failed when the
+    lock or the state home fails."""
     home = state.home(cfg)
     try:
         home.mkdir(parents=True, exist_ok=True)
-        fd = os.open(home / "notify.flock", os.O_RDWR | os.O_CREAT, 0o600)
+        fd = os.open(home / name, os.O_RDWR | os.O_CREAT, 0o600)
     except OSError as e:
         raise Failed(f"cannot open the lock in the state home ({type(e).__name__})") from e
     try:
@@ -144,9 +186,9 @@ def run(cfg: dict, now: dt.datetime | None = None) -> tuple[int, int, int]:
         except (BlockingIOError, PermissionError):
             raise Busy() from None
         except OSError as e:
-            raise Failed(f"cannot lock notify.flock ({type(e).__name__})") from e
+            raise Failed(f"cannot lock {name} ({type(e).__name__})") from e
         try:
-            return _run(cfg, conf, now or clock())
+            return fn()
         except OSError as e:  # the text of an OSError holds a path at most
             raise Failed(f"the state home: {e}") from e
         finally:
@@ -167,8 +209,11 @@ def _run(cfg: dict, conf: dict, now: dt.datetime) -> tuple[int, int, int]:
     ns = state.read_json(path, "notify state")
     counts = {"sent": 0, "held": 0, "skipped": 0}
     click = conf["page_url"] or None
+    handed = None  # the offset from which wb pester pushes the waits: from its first run, which notes it
+    if conf.get("pester_state") and (home / conf["pester_state"]).exists():
+        handed = state.read_json(home / conf["pester_state"], "pester state").get("from", 0)
 
-    def push(title: str, body: str, priority: str, tags: str, mark=lambda: None) -> bool:
+    def push(title: str, body: str, priority: str, tags: str, mark=lambda: None, click=click) -> bool:
         """The 1 path of each send. In the quiet hours it sends nothing and marks nothing: the send stays pending
         for the first run after their end. Else mark() records it as sent, then the send, then the save."""
         if quiet(conf, local):
@@ -188,6 +233,7 @@ def _run(cfg: dict, conf: dict, now: dt.datetime) -> tuple[int, int, int]:
             f.seek(ns["offset"])
             data = f.read()
     for raw in data[:data.rfind(b"\n") + 1].splitlines(keepends=True):  # a tail with no line feed waits
+        at_ = ns["offset"]
         ns["offset"] += len(raw)
         try:
             ev = json.loads(raw)
@@ -197,10 +243,14 @@ def _run(cfg: dict, conf: dict, now: dt.datetime) -> tuple[int, int, int]:
             counts["skipped"] += 1
             continue
         kind, item = ev["kind"], ev["item"]
+        if kind in QUIET_KINDS:
+            continue
         if kind == "merge":
             ns["merged"] += 1
         if not (kind in ("wait", "stop") or kind == "ready" and ev.get("tier") == "High"):
             ns["fyi"].append(f"#{item} {kind}")
+            continue
+        if handed is not None and at_ >= handed and kind != "stop":  # wb pester pushes the waits
             continue
         # shortcut: sent keeps each key for good, so it grows by 1 entry per wait; upgrade with a rotation
         k = f"{item}|{ev.get('key') or kind}"
@@ -218,6 +268,8 @@ def _run(cfg: dict, conf: dict, now: dt.datetime) -> tuple[int, int, int]:
             ns["sent"][k] = {**entry, "remind": False}
             ns["held"].append(item)
             counts["held"] += 1
+        elif kind == "wait":
+            events.append(cfg, "ask", item, case=ev.get("case"), key=ev.get("key"), via="notify")
     for e in ns["sent"].values():
         due = dt.datetime.fromisoformat(e["time"]) + dt.timedelta(hours=conf["remind_hours"])
         if e["remind"] and now >= due:  # 1 reminder at most; in the quiet hours push defers it to their end
@@ -235,5 +287,8 @@ def _run(cfg: dict, conf: dict, now: dt.datetime) -> tuple[int, int, int]:
     if dt.datetime.fromisoformat(ns["digest_last"]) < slot:  # a missed slot goes once, late, after the quiet hours
         push(f"Workbench digest {slot:%H:%M}", digest(cfg, conf, ns, local), "default", "workbench",
              lambda: ns.update(digest_last=slot.isoformat(), held=[], merged=0))
+    from wb import tokens
+
+    tokens.weekly(cfg, ns, local, push, click and click + "tokens.html")
     state.write_json(path, ns)
     return counts["sent"], counts["held"], counts["skipped"]

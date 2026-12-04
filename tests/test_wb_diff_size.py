@@ -1,4 +1,4 @@
-"""At ready, records.diff holds the files and lines of base...pushed."""
+"""at ready, records.diff holds the files and lines of base...pushed."""
 
 from __future__ import annotations
 

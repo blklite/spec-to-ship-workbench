@@ -116,3 +116,159 @@ def test_process_files_name_no_budget_value(name):
     shares by key, not by value."""
     found = typed_values((ROOT / "process" / name).read_text(encoding="utf-8"))
     assert not found, f"a value in place of a config: key in {name}: {found}"
+
+
+# --- the 2 keys of the builder choice ---
+
+from runner import UsageError, config  # noqa: E402
+
+OPTION_CFG = {"runners": {"opus": {"adapter": "fake", "model": "m"}, "neon-build": {"adapter": "fake", "model": "n"}}}
+
+
+def option_roles(builder: dict, **others) -> dict:
+    return {"roles": {"builder": {"persona": "p", "runner": "opus", **builder},
+                      "reviewer": {"persona": "p", "runner": "opus", **others}}}
+
+
+@pytest.mark.parametrize("tiers", [None, ["Low"], ["Medium"], ["Low", "Medium"], []])
+def test_option_runner_a_builder_pair_loads(tiers):
+    builder = {"option_runner": "neon-build", **({} if tiers is None else {"option_tiers": tiers})}
+    config.check_option_runner(OPTION_CFG, option_roles(builder))
+    config.check_option_runner(OPTION_CFG, option_roles({}))
+
+
+@pytest.mark.parametrize("key,value", [("option_runner", "neon-build"), ("option_tiers", ["Low"])])
+def test_option_runner_a_key_on_another_role_is_a_usage_error(key, value):
+    with pytest.raises(UsageError, match=f"role reviewer: {key} is a key of \\[roles.builder\\] only"):
+        config.check_option_runner(OPTION_CFG, option_roles({}, **{key: value}))
+
+
+@pytest.mark.parametrize("name", ["nope", 7, ["neon-build"]])
+def test_option_runner_an_unknown_runner_is_a_usage_error(name):
+    with pytest.raises(UsageError, match="unknown runner|option_runner must name"):
+        config.check_option_runner(OPTION_CFG, option_roles({"option_runner": name}))
+
+
+@pytest.mark.parametrize("tiers", [["High"], ["Low", "High"], ["x"], "Low", ["low"], [None], {"Low": 1}])
+def test_option_runner_a_tier_not_low_or_medium_is_a_usage_error(tiers):
+    with pytest.raises(UsageError, match="option_tiers must be a list of Low and Medium"):
+        config.check_option_runner(OPTION_CFG, option_roles({"option_runner": "neon-build", "option_tiers": tiers}))
+
+
+def test_option_tiers_needs_option_runner():
+    with pytest.raises(UsageError, match="option_tiers needs option_runner"):
+        config.check_option_runner(OPTION_CFG, option_roles({"option_tiers": ["Low"]}))
+
+
+def test_option_runner_a_bad_key_is_a_usage_error_at_load(tmp_path, capsys):
+    from wb.cli import main
+    from wb_fakes import make_cfg
+
+    cfg, personas = make_cfg(tmp_path)
+    personas["roles"]["builder"]["option_tiers"] = ["High"]
+    personas["roles"]["builder"]["option_runner"] = "fake-builder"
+    assert main(["status"], cfg=cfg, personas=personas) == 2
+    assert "wb: role builder: option_tiers must be a list of Low and Medium" in capsys.readouterr().err
+
+
+def test_option_runner_the_personas_example_documents_the_keys_commented_out():
+    path = ROOT / "config" / "personas.example.toml"
+    text = path.read_text(encoding="utf-8")
+    assert not set(config.OPTION_KEYS) & set(config.load_personas(path)["roles"]["builder"])
+    assert [x for x in text.splitlines() if x.startswith(("# option_runner = ", "# option_tiers = "))] == [
+        '# option_runner = "neon-build"', '# option_tiers = ["Low", "Medium"]']
+    for key in config.OPTION_KEYS:
+        text = text.replace(f"\n# {key} = ", f"\n{key} = ")
+    builder = tomllib.loads(text)["roles"]["builder"]
+    assert builder["option_runner"] == "neon-build" and builder["option_tiers"] == ["Low", "Medium"]
+    config.check_option_runner(load(), {"roles": {"builder": builder}})
+
+
+# --- the 2 keys of the Codex builder trial ---
+
+LOW_CFG = {"runners": {"opus": {"adapter": "fake", "model": "m"}, "codex-build": {"adapter": "codex", "model": "c"}}}
+
+
+@pytest.mark.parametrize("items", [None, 1, 10, 100])
+def test_low_runner_a_builder_pair_loads(items):
+    builder = {"low_runner": "codex-build", **({} if items is None else {"low_runner_items": items})}
+    config.check_low_runner(LOW_CFG, option_roles(builder))
+    config.check_low_runner(LOW_CFG, option_roles({}))
+
+
+@pytest.mark.parametrize("key,value", [("low_runner", "codex-build"), ("low_runner_items", 10)])
+def test_low_runner_a_key_on_another_role_is_a_usage_error(key, value):
+    with pytest.raises(UsageError, match=f"role reviewer: {key} is a key of \\[roles.builder\\] only"):
+        config.check_low_runner(LOW_CFG, option_roles({}, **{key: value}))
+
+
+@pytest.mark.parametrize("name", ["nope", 7, ["codex-build"]])
+def test_low_runner_an_unknown_runner_is_a_usage_error(name):
+    with pytest.raises(UsageError, match="unknown runner|low_runner must name"):
+        config.check_low_runner(LOW_CFG, option_roles({"low_runner": name}))
+
+
+@pytest.mark.parametrize("items", [0, 101, -1, True, "10", 10.0, None])
+def test_low_runner_a_count_outside_1_to_100_is_a_usage_error(items):
+    with pytest.raises(UsageError, match="low_runner_items must be a whole number of 1 to 100"):
+        config.check_low_runner(LOW_CFG, option_roles({"low_runner": "codex-build", "low_runner_items": items}))
+
+
+def test_low_runner_items_needs_low_runner():
+    with pytest.raises(UsageError, match="low_runner_items needs low_runner"):
+        config.check_low_runner(LOW_CFG, option_roles({"low_runner_items": 10}))
+
+
+def test_low_runner_a_bad_key_is_a_usage_error_at_load(tmp_path, capsys):
+    from wb.cli import main
+    from wb_fakes import make_cfg
+
+    cfg, personas = make_cfg(tmp_path)
+    personas["roles"]["builder"].update(low_runner="fake-builder", low_runner_items=0)
+    assert main(["status"], cfg=cfg, personas=personas) == 2
+    assert "wb: role builder: low_runner_items must be a whole number of 1 to 100" in capsys.readouterr().err
+
+
+def test_low_runner_the_personas_example_documents_the_keys_commented_out():
+    path = ROOT / "config" / "personas.example.toml"
+    text = path.read_text(encoding="utf-8")
+    assert not set(config.LOW_KEYS) & set(config.load_personas(path)["roles"]["builder"])
+    assert [x for x in text.splitlines() if x.startswith(("# low_runner = ", "# low_runner_items = "))] == [
+        '# low_runner = "codex-build"', "# low_runner_items = 10"]
+    for key in config.LOW_KEYS:
+        text = text.replace(f"\n# {key} = ", f"\n{key} = ")
+    builder = tomllib.loads(text)["roles"]["builder"]
+    assert builder["low_runner"] == "codex-build" and builder["low_runner_items"] == 10
+    example = load()
+    assert example["runners"]["codex-build"]["adapter"] == "codex"
+    config.check_low_runner(example, {"roles": {"builder": builder}})
+
+
+# --- low_runner is a Codex runner of its own ---
+
+def test_low_runner_of_an_adapter_other_than_codex_is_a_usage_error():
+    cfg = {"runners": {**LOW_CFG["runners"], "agy-build": {"adapter": "antigravity", "model": "a"}}}
+    with pytest.raises(UsageError, match="role builder: low_runner agy-build has the adapter antigravity, not codex"):
+        config.check_low_runner(cfg, option_roles({"low_runner": "agy-build"}))
+
+
+@pytest.mark.parametrize("key", ["small_runner", "option_runner"])
+def test_low_runner_equal_to_small_runner_or_option_runner_is_a_usage_error(key):
+    with pytest.raises(UsageError, match=f"role builder: low_runner codex-build is also the {key}"):
+        config.check_low_runner(LOW_CFG, option_roles({"low_runner": "codex-build", key: "codex-build"}))
+
+
+def test_low_runner_a_codex_runner_apart_from_small_and_option_runner_loads():
+    cfg = {"runners": {**LOW_CFG["runners"], "codex-check": {"adapter": "codex", "model": "c"}}}
+    config.check_low_runner(cfg, option_roles({"low_runner": "codex-build", "low_runner_items": 10,
+                                               "small_runner": "opus", "option_runner": "codex-check"}))
+
+
+def test_low_runner_of_another_adapter_is_a_usage_error_at_load(tmp_path, capsys):
+    from wb.cli import main
+    from wb_fakes import make_cfg
+
+    cfg, personas = make_cfg(tmp_path)
+    personas["roles"]["builder"]["low_runner"] = "fake-builder"
+    assert main(["status"], cfg=cfg, personas=personas) == 2
+    assert "wb: role builder: low_runner fake-builder has the adapter fake, not codex" in capsys.readouterr().err

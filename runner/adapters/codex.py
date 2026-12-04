@@ -4,28 +4,39 @@ Runner table:
 
     adapter = "codex"
     model = "<model>"                   -m
-    sandbox = "read-only"               -s: read-only or workspace-write
+    sandbox = "read-only"               -s: read-only or workspace-write; or
+                                        "wrap": no -s, in the write mode of
+                                        scripts/wrap-codex.sh (a build)
     require_commands = true             optional: a run with no command is
                                         UNAVAILABLE (see parse)
 
 It always passes -C <folder>, --ephemeral, --ignore-user-config and
 --ignore-rules, so that no user config, profile or rules file adds a
 permission. The command line is built from these keys only. It never passes a
---dangerously-* flag, --search, --add-dir, --oss, -c/--config, -p/--profile,
+--dangerously-* flag (the wrap adds them in sandbox = "wrap"), --search, --add-dir, --oss, -c/--config, -p/--profile,
 --enable, --approve-for-me, --skip-git-repo-check or -s danger-full-access; a
-table that asks for one is a usage error.
+table that asks for one is a usage error. With sandbox = "wrap" the table needs
+wrap = ["/.../wrap-codex.sh", "write"]: that wrap is the sandbox, and it turns
+off Codex's own. After each wrapped step the step copies the NESTED_LOG.
+
+A quota form (QUOTA) in the message of a turn.failed event or of a top-level
+error event, or on a line of stderr (check_quota), is a quota stop: the step is
+FAILED with "quota stop: <text>". An error item, a command output or a message
+text is never one: a stream retry or a source file can hold the words.
 """
 
 from __future__ import annotations
 
 import json
+import re
 from pathlib import Path
 
 from runner import UsageError
 from runner.adapters import Reply, check_keys, check_value, count
 
 KEYS = {"sandbox", "require_commands"}
-SANDBOXES = {"read-only", "workspace-write"}
+SANDBOXES = {"read-only", "workspace-write", "wrap"}
+NESTED_LOG = ".wb-nested.jsonl"
 _WIDER = "the runner config is the only source of permission"
 FORBIDDEN_KEYS = {
     "dangerously_bypass_approvals_and_sandbox": "the runner never bypasses the sandbox",
@@ -52,6 +63,18 @@ MESSAGE_TYPES = ("agent_message", "assistant_message")
 # not fatal; any other, also "failed to reconnect ...", is.
 RETRY_TEXTS = ("Reconnecting... ", "stream disconnected before completion: ",
                "stream disconnected - retrying sampling request (")
+# the forms of a Codex quota stop: a best guess, as no real one is on record; change them here only
+QUOTA = re.compile(r"usage limit|usage_limit_reached|insufficient_quota|quota exceeded", re.IGNORECASE)
+
+
+def _quota(text) -> str | None:
+    """text, stripped and at most 300 characters, when it holds a quota form, else None."""
+    return text.strip()[:300] if isinstance(text, str) and QUOTA.search(text) else None
+
+
+def check_quota(reply: Reply, stderr: str, nested: list) -> None:
+    """After parse: the stream's quota stop, else the first line of stderr with a quota form. nested is not read."""
+    reply.quota = reply.quota or next(filter(None, map(_quota, stderr.splitlines())), None)
 
 
 def validate(name: str, table: dict) -> None:
@@ -62,6 +85,12 @@ def validate(name: str, table: dict) -> None:
         raise UsageError(f"runner {name}: sandbox danger-full-access is forbidden")
     if not isinstance(sandbox, str) or sandbox not in SANDBOXES:  # the type first: a list is unhashable
         raise UsageError(f"runner {name}: sandbox takes {sorted(SANDBOXES)}, got {sandbox!r}")
+    wrap = table.get("wrap")
+    codex_wrap = isinstance(wrap, list) and bool(wrap) and isinstance(wrap[0], str) and wrap[0].endswith("/wrap-codex.sh")
+    if sandbox == "wrap" and not (codex_wrap and wrap[1:] == ["write"]):
+        raise UsageError(f"runner {name}: sandbox wrap needs wrap = [\"/.../wrap-codex.sh\", \"write\"], got {wrap!r}")
+    if codex_wrap and sandbox != "wrap":  # the wrap turns Codex's sandbox off: -s would only look safe
+        raise UsageError(f"runner {name}: wrap-codex.sh turns off Codex's sandbox: it needs sandbox = \"wrap\"")
     if not isinstance(table.get("require_commands", False), bool):
         raise UsageError(f"runner {name}: require_commands must be true or false")
 
@@ -71,8 +100,9 @@ def program(table: dict) -> str:
 
 
 def argv(table: dict, exe: str, folder: Path) -> list[str]:
+    sandbox = [] if table["sandbox"] == "wrap" else ["-s", table["sandbox"]]
     return [exe, "exec", "--json", "-C", str(folder), "--ephemeral", "--ignore-user-config",
-            "--ignore-rules", "-s", table["sandbox"], "-m", table["model"], "-"]
+            "--ignore-rules", *sandbox, "-m", table["model"], "-"]
 
 
 def parse(stdout: str, table: dict) -> Reply:
@@ -104,7 +134,7 @@ def parse(stdout: str, table: dict) -> Reply:
                 errors[key] = item.get("message")
         if kind == "item.completed" and isinstance(item, dict):
             if (item.get("type") or item.get("item_type")) in MESSAGE_TYPES and isinstance(item.get("text"), str):
-                reply.final_text = item["text"]  # the last message is the final one
+                reply.final_text = reply.report = item["text"]  # the last message is the final one
         elif kind == "turn.completed" and isinstance(ev.get("usage"), dict):
             u = ev["usage"]
             turns += 1
@@ -117,8 +147,10 @@ def parse(stdout: str, table: dict) -> Reply:
         elif kind == "turn.failed":
             err = ev.get("error")
             reply.error = str(err.get("message") if isinstance(err, dict) else err)
+            reply.quota = reply.quota or _quota(reply.error)
         elif kind == "error":
             reply.error = str(ev.get("message"))
+            reply.quota = reply.quota or _quota(reply.error)
     reply.commands = len(commands)
     if table.get("require_commands"):
         if not commands:

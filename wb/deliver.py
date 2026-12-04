@@ -25,7 +25,7 @@ import traceback
 from pathlib import Path
 
 from runner import UsageError
-from wb import cli, events, guard, machine, push, run, state, tracker
+from wb import cli, events, guard, machine, push, run, spec_checks, state, tracker
 
 NUMBERS = ("retry_seconds", "slot_seconds", "command_seconds")
 LISTS = ("gate_source", "ado")
@@ -98,11 +98,16 @@ def last_step(st: dict, roles: tuple, verdicts: tuple | None = None) -> dict | N
                  and (verdicts is None or s["outcome"]["verdict"] in verdicts)), None)
 
 
-def record(cfg: dict, item_id: str, **args) -> None:
+def unavailable(line: str) -> bool:
+    """A second review line of no review: the bare `UNAVAILABLE` form or `CODE-REVIEW: UNAVAILABLE (<reason>)`."""
+    return line.startswith(("UNAVAILABLE", "CODE-REVIEW: UNAVAILABLE"))
+
+
+def record(cfg: dict, item_id: str, **args) -> str | None:
     """1 record of `wb record`, made here: the CLI refuses while this run holds the lock. cli._apply makes the
-    side effects of `wb record` (a merge writes the `merge` event)."""
+    side effects of `wb record` (a merge writes the `merge` event); its DONE or NOTE line, or None."""
     with state.answer_lock(cfg, item_id):
-        cli._apply(cfg, argparse.Namespace(**args), state.load(cfg, item_id))
+        return cli._apply(cfg, argparse.Namespace(**args), state.load(cfg, item_id))
 
 
 class Chain:
@@ -211,14 +216,15 @@ class Chain:
 
     def review(self, name: str) -> dict:
         """{"line", "seconds", "output"} of the code review or the second review; a second review may be
-        UNAVAILABLE, which the gate judges: after a pass of the gate, a new run takes that result again."""
+        unavailable (see `unavailable`), which the gate judges: after a pass of the gate, a new run takes that result
+        again."""
         result = self.done(name) or (self.done("gate") and self.done(f"{name}-unavailable"))
         if result:
             return result
         start = time.monotonic()
         code, _, _, last = self.command(name, f"{repo_key(self.st)}.{name}")
         result = {"line": last, "seconds": time.monotonic() - start, "output": f"{name}.out"}
-        if not (name == "second_review" and last.startswith("UNAVAILABLE")):
+        if not (name == "second_review" and unavailable(last)):
             what = name.replace("_", " ")
             try:
                 counts = cli._review(last) if code == 0 and machine.CODE_REVIEW_LINE.fullmatch(last) else None
@@ -267,11 +273,12 @@ class Chain:
         if code != 0 or line not in (x.strip() for x in out.splitlines()):
             why = next((x.strip() for x in out.splitlines() if x.startswith("DELIVERY-CHECK:")), last)
             raise Stop(f"{why or 'no output'} (exit {code})")
-        available = second and not second["line"].startswith("UNAVAILABLE")
+        available = second and not unavailable(second["line"])
         record(self.cfg, st["id"], kind="gate", host_passed=host["passed"], host_failed=host["failed"],
                review=cli._review(review["line"]), reviewer="CLOSE" if reviewer_line == "REVIEW: CLOSE" else "REWORK",
                mutants=mutants, second=cli._review(second["line"]) if available else None,
                second_seconds=second["seconds"] if available else None)
+        self.mark("gate-second-review", second is not None)  # the decision of this pass, for a resume
         self.mark("gate", line)
         return line
 
@@ -284,7 +291,7 @@ class Chain:
         if not sha:
             sha = self.put(gate_line)
             self.mark("merge-put", sha)
-        record(self.cfg, self.st["id"], kind="merge", sha=sha, time=None, by="main")
+        print(record(self.cfg, self.st["id"], kind="merge", sha=sha, time=None, by="main"))
         self.mark("merge", sha)
         return sha
 
@@ -315,7 +322,9 @@ class Chain:
         usd = self.dir / "usd.txt"
         usd.write_text(f"{round(sum(s['usd'] for s in self.st['steps'] if isinstance(s['usd'], (int, float))), 6)}\n",
                        encoding="utf-8")
-        parts = [f"Merged: {sha}", gate_line] + [r["line"] for r in reviews]
+        from wb import tokens  # here: tokens imports wb.board, which imports this module
+
+        parts = [f"Merged: {sha}", gate_line] + [r["line"] for r in reviews] + [tokens.merge_line(self.cfg, self.st)]
         text = "".join(f"<p>{html.escape(p)}</p>\n" for p in parts) + "".join(
             f"<pre>{html.escape((self.dir / r['output']).read_text(encoding='utf-8'))}</pre>\n" for r in reviews)
         comment = self.dir / "comment.html"
@@ -337,6 +346,11 @@ def merged(st: dict) -> str | None:
 
 
 def chain(cfg: dict, item_id: str) -> str:
+    """The delivery chain of a ready item. At Low tier the second review runs when the spec asks
+    (spec_checks, as machine.roles_of). A spec that cannot be read is a stop before any call, not the first-role
+    fallback of machine.roles_of: the gate reads --spec too and would refuse later, so the stop is the safer
+    choice. After a passed gate the decision stored with it (gate-second-review.done) is used, not the spec and not
+    a second_review marker of an earlier try; a gate passed before that marker existed ran no Low second review."""
     st = state.load(cfg, item_id)
     if st["status"] != "ready":
         raise Stop(f"item {item_id} is not ready (status {st['status']})")
@@ -354,8 +368,18 @@ def chain(cfg: dict, item_id: str) -> str:
         mutants = cli._mutants(f"{m.group(1)}/{m.group(2)}")
     except ValueError:
         raise Stop(f"{m.group(0)}: the gate needs at least 1 mutant and no more killed than mutants") from None
+    deliver_dir = state.item_dir(cfg, st["id"]) / "deliver" / head
+    if st["tier"] != "Low":
+        want_second = True
+    elif (deliver_dir / "gate.done").is_file():  # the decision stored with the passed gate, not a review marker
+        decision = deliver_dir / "gate-second-review.done"
+        want_second = decision.is_file() and json.loads(decision.read_text(encoding="utf-8")) is True
+    else:
+        want_second, err = spec_checks.file_asks_second_review((st.get("spec") or {}).get("path"))
+        if err:
+            raise Stop(f"cannot read spec: {err}")
     for key in NUMBERS + ("review_state",) + LISTS + tuple(
-            f"{repo_key(st)}.{k}" for k in REPO_LISTS if k != "second_review" or st["tier"] != "Low"):
+            f"{repo_key(st)}.{k}" for k in REPO_LISTS if k != "second_review" or want_second):
         setting(cfg, key)  # before the first call: never a merge, then a stop for a missing list
     c = Chain(cfg, st, head)
     if not c.done("gate"):  # after the gate no call reads the work folder
@@ -364,7 +388,7 @@ def chain(cfg: dict, item_id: str) -> str:
     c.pull_request()
     host = c.host_test()
     review = c.review("code_review")
-    second = c.review("second_review") if st["tier"] != "Low" else None  # as machine.roles_of
+    second = c.review("second_review") if want_second else None  # as machine.roles_of
     gate_line = c.gate(host, self_check, review, reviewer["last_line"], second, mutants)
     sha = c.merge(gate_line)
     c.ado(sha, gate_line, [r for r in (review, second) if r])

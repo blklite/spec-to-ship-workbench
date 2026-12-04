@@ -1,4 +1,4 @@
-"""Each run writes counters.json, stdout.txt and stderr.txt in its
+"""each run writes counters.json, stdout.txt and stderr.txt in its
 run folder; the dollars come from prices.json through cost.py, or "unpriced".
 
 Fixture prices (tests/fixtures/cost/prices.json), per million tokens:

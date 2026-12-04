@@ -1,4 +1,4 @@
-"""The secret guard. Before a guarded step and before each
+"""the secret guard. Before a guarded step and before each
 push, the diff of the work folder against the base (untracked files too), the
 commit messages since the base and the pull request text go to
 scripts/secret-scan.sh --message with WORKBENCH_DENYLIST unset. A hit makes the
@@ -81,6 +81,37 @@ def test_a_hit_in_a_commit_message_or_a_committed_file_stops_the_push(item):
     assert text.startswith("Before the push, the secret guard found 3 hits: a.txt:2 github-token;"
                            " a commit, a.txt:2 github-token; a commit message github-token")
     assert SECRET not in text and r.pushes == []
+
+
+OPENAI = "sk-" + "proj-" + "Zq_-" * 6  # class openai-key
+GOOGLE = "AI" + "za" + "Zq" * 17 + "Z"  # class google-key
+
+
+def test_an_openai_key_on_an_added_line_stops_the_push(item):
+    cfg, personas, r, work = item
+    (work / "a.txt").write_text("ok\n" + OPENAI + "\n", encoding="utf-8")
+    git(work, "add", "a.txt")
+    git(work, "commit", "-q", "-m", "add a file")
+    r.add("spec-checker", GO).add("builder", READY)
+    st = machine.run_next(cfg, personas, "7")
+    assert (st["stage"], st["status"]) == ("build", "waiting")
+    text = st["question"]["text"]
+    assert text.startswith("Before the push, the secret guard found 2 hits: a.txt:2 openai-key;"
+                           " a commit, a.txt:2 openai-key")
+    assert OPENAI not in text and all(OPENAI not in c for c in comments(cfg)) and r.pushes == []
+
+
+def test_a_google_key_in_an_untracked_file_stops_a_guarded_step(item):
+    cfg, personas, r, work = item
+    cfg["runners"]["fake-builder"]["guard"] = True
+    r.add("spec-checker", GO).add("builder", READY)
+    (work / "notes.txt").write_text("line one\nkey = " + GOOGLE + "\n", encoding="utf-8")  # untracked
+    st = machine.run_next(cfg, personas, "7")
+    assert (st["stage"], st["status"], st["question"]["case"]) == ("build", "waiting", 2)
+    assert r.roles() == ["spec-checker"]  # the build step did not run
+    text = st["question"]["text"]
+    assert text.startswith("Before the builder step, the secret guard found 1 hits: notes.txt:2 google-key")
+    assert all(GOOGLE not in c for c in comments(cfg)) and GOOGLE not in text
 
 
 def test_a_hit_in_the_pull_request_text_stops_the_push(item, monkeypatch):
@@ -296,7 +327,7 @@ EXCLUDE = "the .git of the work folder has an info/exclude rule, which a clone d
     ("*.env\n", EXCLUDE), ("# a comment\n secret.txt\n", EXCLUDE), ("\\#name\n", EXCLUDE), ("\t\n", EXCLUDE),
     (" #x\n", EXCLUDE)])
 def test_an_info_exclude_rule_is_refused(tmp_path, text, why):
-    """A rule hides a file from the diff and from git status. The git init template
+    """a rule hides a file from the diff and from git status. The git init template
     holds only comments."""
     git(tmp_path, "init", "-q")
     exclude = tmp_path / ".git" / "info" / "exclude"
@@ -447,7 +478,7 @@ def test_a_decorator_on_an_added_line_is_not_an_email(item):
 
 def test_an_email_on_an_added_line_is_still_found(item):
     cfg, personas, r, work = item
-    who = "ab" + "@" + "corp" + ".example.invalid"
+    who = "ab" + "@" + "corp" + ".com"
     (work / "m.txt").write_text("ok\n" + who + "\n", encoding="utf-8")
     git(work, "add", "m.txt")
     git(work, "commit", "-q", "-m", "add a file")
@@ -497,7 +528,7 @@ def test_a_hit_on_a_removed_line_does_not_stop_the_push(item):
 
 
 def test_added_lines_above_a_base_hit_and_edited_again_are_clean(item):
-    """A case seen in use: the hunks of the diff and of both commits show the base line as context."""
+    """The case: the hunks of the diff and of both commits show the base line as context."""
     cfg, personas, r, work = item
     _base(work, ["one", HOME_HIT, "three"])
     _commit(work, ["one", "new a", "new b", HOME_HIT, "three"], "add 2 lines")
@@ -824,7 +855,8 @@ def test_a_rework_that_hides_a_change_pushes_no_new_head(item, monkeypatch, bit)
         return inner(folder, prompt, timeout, runner, out, cfg=cfg)
 
     monkeypatch.setattr(machine, "run_step", step)
-    r.add("spec-checker", GO).add("builder", READY).add("reviewer", "REVIEW: REWORK - 1 blocking", CLOSE)
+    r.add("spec-checker", GO).add("builder", READY).add("reviewer", "[High] Certain a.py:1 - x (blocking)\n"
+                                                        "REVIEW: REWORK - 1 blocking", CLOSE)
     r.add("second-reviewer", CR_CLEAN).add("rework", "REWORK: DONE")
     st = machine.run_next(cfg, personas, "7")
     assert (st["stage"], st["status"], st["question"]["case"]) == ("rework", "waiting", 2)
@@ -965,7 +997,7 @@ def test_a_base_line_in_a_hunk_header_does_not_stop_the_push(item):
     assert _scan(cfg, work) is None
 
 
-# --- the mutants that survived the probe of the ignored-files scan ---
+# --- the mutants that survived ---
 
 def test_a_clean_ignored_file_from_the_builder_is_no_uncommitted_change(item, monkeypatch):
     """M33: git status lists no ignored file."""
@@ -1053,3 +1085,65 @@ def test_a_junction_to_a_removed_folder_does_not_stop_the_guard(item, tmp_path):
     outside.rmdir()
     assert _scan(cfg, work) is None
     assert os.path.isjunction(d)
+
+
+# --- the stop text has the end of the stderr of the scan ---
+
+def fake_scan(tmp_path, monkeypatch, body: str) -> None:
+    fake_root = tmp_path / "fake-root"
+    (fake_root / "scripts").mkdir(parents=True, exist_ok=True)
+    (fake_root / "scripts" / "secret-scan.sh").write_text(body, encoding="utf-8")
+    monkeypatch.setattr(guard, "ROOT", fake_root)
+
+
+def test_stderr_end_is_in_the_stop_text_and_all_of_it_in_guard_err(item, tmp_path, monkeypatch):
+    cfg, personas, r, _ = item
+    long = "y" * 250
+    fake_scan(tmp_path, monkeypatch, "printf 'one\\ntwo\\nthree\\n\\nfour\\033[31m red\\n%s\\n\\n' " + long
+              + " >&2\nprintf 'a cut\\001 b\\n' >&2\nexit 3\n")
+    r.add("spec-checker", GO).add("builder", READY)
+    st = machine.run_next(cfg, personas, "7")
+    item_dir = state.item_dir(cfg, "7")
+    assert st["status"] == "waiting" and r.pushes == []
+    assert st["question"]["text"] == (f"Before the push, the secret scan exited with code 3: four[31m red;"
+                                      f" {'y' * 200}; a cut b (scan file: {item_dir / 'guard.txt'}).")
+    assert (item_dir / "guard.err").read_text(encoding="utf-8") == (
+        f"one\ntwo\nthree\n\nfour\033[31m red\n{long}\n\na cut\001 b\n")
+
+
+def test_stderr_of_exit_1_with_no_hit_lines_is_in_the_stop_text(item, tmp_path, monkeypatch):
+    cfg, personas, r, _ = item
+    fake_scan(tmp_path, monkeypatch, "echo 'secret-scan: cannot read the list' >&2\nexit 1\n")
+    r.add("spec-checker", GO).add("builder", READY)
+    st = machine.run_next(cfg, personas, "7")
+    assert "the secret scan exited with code 1: secret-scan: cannot read the list (scan file: " in \
+        st["question"]["text"]
+
+
+def test_stderr_of_a_clean_exit_does_not_wait(item, tmp_path, monkeypatch):
+    cfg, personas, r, _ = item
+    fake_scan(tmp_path, monkeypatch, "echo 'secret-scan: clean' >&2\nexit 0\n")
+    r.add("spec-checker", GO).add("builder", READY).add("reviewer", CLOSE).add("second-reviewer", CR_CLEAN)
+    assert machine.run_next(cfg, personas, "7")["status"] == "ready"
+    assert (state.item_dir(cfg, "7") / "guard.err").read_text(encoding="utf-8") == "secret-scan: clean\n"
+
+
+def test_stderr_of_a_hit_list_keeps_the_hit_text(item):
+    cfg, personas, r, work = item
+    cfg["runners"]["fake-builder"]["guard"] = True
+    r.add("spec-checker", GO).add("builder", READY)
+    (work / "notes.txt").write_text("key = " + SECRET + "\n", encoding="utf-8")
+    st = machine.run_next(cfg, personas, "7")
+    item_dir = state.item_dir(cfg, "7")
+    assert st["question"]["text"] == (f"Before the builder step, the secret guard found 1 hits: notes.txt:1"
+                                      f" github-token (scan file: {item_dir / 'guard.txt'}).")
+    err = (item_dir / "guard.err").read_text(encoding="utf-8")
+    assert "WORKBENCH_DENYLIST is not set" in err and SECRET not in err
+
+
+def test_stderr_that_is_empty_adds_no_colon(item, tmp_path, monkeypatch):
+    cfg, personas, r, _ = item
+    fake_scan(tmp_path, monkeypatch, "exit 3\n")
+    r.add("spec-checker", GO).add("builder", READY)
+    st = machine.run_next(cfg, personas, "7")
+    assert "the secret scan exited with code 3 (scan file: " in st["question"]["text"]

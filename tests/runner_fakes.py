@@ -39,7 +39,7 @@ def install(monkeypatch, tmp_path: Path, name: str) -> Path:
     monkeypatch.setenv("PATH", str(bin_dir) + os.pathsep + os.environ.get("PATH", ""))
     log = tmp_path / "cli-log.json"
     monkeypatch.setenv("FAKE_CLI_LOG", str(log))
-    for var in ("FAKE_CLI_OUTPUT", "FAKE_CLI_MORE", "FAKE_CLI_EXIT", "FAKE_CLI_CHILD"):
+    for var in ("FAKE_CLI_OUTPUT", "FAKE_CLI_MORE", "FAKE_CLI_EXIT", "FAKE_CLI_CHILD", "FAKE_CLI_STDERR"):
         monkeypatch.delenv(var, raising=False)
     return bin_dir
 

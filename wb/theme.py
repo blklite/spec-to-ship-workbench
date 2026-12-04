@@ -1,9 +1,7 @@
-"""The theme scripts and the theme group of the pages. The 2 scripts are byte-for-byte copies of the 2
-scripts of the page shell of a separate site viewer by the same author, which can serve these pages: its CSP
-(a SHA-256 for each script) then allows them, and the pages share its stored choice. The copies are the
-author's own code, released here under the MIT licence of this repo. Change no byte: a changed script no longer
-runs under that CSP. The key of that stored choice is private config (`pages.theme_key`): scripts() puts it in
-the slot of the key literal."""
+"""The theme scripts and the theme group of the pages: copies, byte for byte, of the 2 scripts of the page
+shell of the site viewer, so that its CSP (a SHA-256 for each script) allows them and the pages share its
+stored choice. Change no byte: a changed script no longer runs under that CSP. The key of that stored
+choice is private config (`pages.theme_key`): scripts() puts it in the slot of the key literal."""
 
 import re
 

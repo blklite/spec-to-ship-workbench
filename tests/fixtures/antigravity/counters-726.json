@@ -1,0 +1,66 @@
+{
+ "item": "146",
+ "attempt": 1,
+ "cli": "agy",
+ "cli_version": "1.5.13",
+ "model_requested": "gemini-4-neon-high",
+ "model_init": "gemini-4-neon-high",
+ "model_log": [
+  "gemini-4-neon-high"
+ ],
+ "permission_mode": "always-proceed",
+ "tools_offered": 60,
+ "argv": [
+  "~/work/neon-run/wrap-neon.sh",
+  "read",
+  "~/.local/bin/agy",
+  "-p",
+  "<full-prompt.txt, 29016 chars, sha256 f0516574377d12cc>",
+  "--model",
+  "gemini-4-neon-high",
+  "--output-format",
+  "stream-json",
+  "--dangerously-skip-permissions",
+  "--disable-slash-commands"
+ ],
+ "cwd": "/work/item",
+ "start": "2026-11-20T22:16:18Z",
+ "end": "2026-11-20T22:20:37Z",
+ "seconds": 258.285,
+ "cli_seconds": 254.717808852,
+ "num_turns": 1,
+ "input_tokens": 138627,
+ "output_tokens": 29979,
+ "thinking_tokens": 27959,
+ "cache_read_tokens": 404658,
+ "total_tokens": 168606,
+ "usd_actual": 0.0,
+ "tools_used": {
+  "read_file": 27
+ },
+ "tool_errors": 0,
+ "hook_denied": 0,
+ "hook_calls": 27,
+ "hook_allowed": 27,
+ "non_json_lines": 0,
+ "result_status": "SUCCESS",
+ "status": "OK",
+ "last_line": "<text 61 chars>",
+ "exit_code": 0,
+ "timed_out": false,
+ "quota_lines": [],
+ "quota_hits": 0,
+ "hosts_in_log": [
+  "daily-cloudcode-pa.googleapis.com"
+ ],
+ "cred_copies_left_by_wrap": [],
+ "leak_check": {
+  "files_with_value": 0,
+  "files_with_first8": 0,
+  "token_forms": 0,
+  "step_home_token_forms": 0
+ },
+ "masked": [],
+ "clone_clean_after": true,
+ "clone_remote": ""
+}

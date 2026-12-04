@@ -2,7 +2,7 @@
 on the argv that it gives bwrap, with a fake bwrap first on PATH. The probe of
 a real step in the wrapper runs on the host (process/sandbox.md).
 
-A wrapped step gets a step folder beside the work folder, with a new
+a wrapped step gets a step folder beside the work folder, with a new
 home and the copies of its inputs, and its Inputs block names the copies.
 """
 
@@ -181,7 +181,8 @@ def test_a_wrapped_step_gets_a_new_step_folder_and_copies_of_its_inputs(tmp_path
     assert step_dir == Path(cfg["work"]["home"]) / "7.step"
     assert list((step_dir / "home").iterdir()) == []
     inputs = step_dir / "inputs"
-    assert sorted(p.name for p in inputs.iterdir()) == ["answer-001.md", "reply-001-spec-checker.txt", "spec.md"]
+    assert sorted(p.name for p in inputs.iterdir()) == ["answer-001.md", "reply-001-spec-checker.txt", "spec.md",
+                                                           "wb-test.py"]
     assert (inputs / "spec.md").read_bytes() == Path(st["spec"]["path"]).read_bytes()
     assert (inputs / "reply-001-spec-checker.txt").read_bytes() == Path(machine.reply_path(st["steps"][0])).read_bytes()
     prompt = (Path(st["steps"][1]["run_folder"]) / "prompt.md").read_text(encoding="utf-8")
@@ -255,7 +256,7 @@ def test_the_real_wrapper_passes_the_probe_and_a_commit_works(host):
     seen = subprocess.run(["bash", str(WRAP), "read", "/usr/bin/env"], cwd=work, env=env, capture_output=True, text=True)
     names = {line.split("=", 1)[0] for line in seen.stdout.splitlines()}
     assert names <= {"PATH", "HOME", "TMPDIR", "LANG", "DISABLE_AUTOUPDATER", "CLAUDE_CODE_OAUTH_TOKEN", "PWD"}, names
-    # the whole value is the token: the filter of the output leaves only <redacted>
+    # the whole value is the token: the filter of the output (review) leaves only <redacted>
     assert "CLAUDE_CODE_OAUTH_TOKEN=<redacted>" in seen.stdout.splitlines()
     assert host["token"] not in seen.stdout + seen.stderr
     subprocess.run(["git", "init", "-q"], cwd=work, check=True)

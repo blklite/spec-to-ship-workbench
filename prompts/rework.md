@@ -23,6 +23,7 @@ The Inputs block above this prompt names:
 
 - Repair the findings that the triage policy (`process/triage.md`) says to repair now: the blocking findings of the review replies that the Inputs block names. A Medium finding in the code of the item may get a repair in this round too; a Low finding and a finding outside the scope of the item go to the follow-up list.
 - Make 1 repair for each finding, with a test that fails without the repair and passes with it.
+- **Repeated findings.** A finding repeats when it cites code that an earlier rework round changed (each `- Repeated cite:` line is 1), or when it has the defect class of a finding of an earlier review. Only a finding graded Certain or Likely counts. Do not patch a repeated finding. Apply the structural fix that the reviewer names. If the reviewer names none, or the fix is outside the spec, end with `REWORK: BLOCKED - repeated finding: <the design question>`.
 - Never remove or weaken a test to make the suite green. Do not widen the scope.
 - Do not commit and do not push. The caller commits after `REWORK: DONE`.
 - Edit files in the work folder only. Your runner may hold you in a sandbox where the work folder is the only place that accepts a write.
@@ -32,9 +33,9 @@ The Inputs block above this prompt names:
 ## The job
 
 1. Ask your fresh-eyes questions first: what did the author assume, what decision was made silently. No one answers during the step: write each question in your reply, then take the answer that the spec and the decision rights give. If they give none, stop with `BLOCKED`.
-2. Read the spec, the review replies, `AGENTS.md` and the decision rights (`process/decision-rights.md`).
+2. Read the spec, the review replies, `AGENTS.md`, the decision rights (`process/decision-rights.md`) and the Builder part of `process/meeseeks.md`.
 3. For each finding: write the test, show that it fails, make the repair, and show that the test passes.
-4. Run the whole test suite and report its counts. Never pipe the test runner through `tail` or `head`: the pipe hides the exit code. If a test cannot run in your sandbox (no network, a path that does not accept a write), name it and say why: the caller runs the whole suite again before the commit.
+4. Run the whole test suite and report its counts. Run the tests with the test wrapper of the Inputs block. Read the full log only when the summary does not explain a failure. A repository whose tests are not pytest keeps the commands of its brief. Never pipe the test runner through `tail` or `head`: the pipe hides the exit code. If a test cannot run in your sandbox (no network, a path that does not accept a write), name it and say why: the caller runs the whole suite again before the commit.
 5. End with a short learning walkthrough: what you did not know, what you understand now, what is still unclear.
 
 If a finding cannot be repaired inside the spec and the decision rights, stop and give the reason.

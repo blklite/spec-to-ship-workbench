@@ -161,3 +161,75 @@ def test_charts_hold_no_colour():
     for k in range(1, 7):  # each class takes its colour from its token in STYLE
         assert f".chart .s{k} {{ fill: var(--series-{k}); }}" in pages.STYLE
     assert ".chart .mark { stroke: var(--mark);" in pages.STYLE
+
+
+def circles(svg: str) -> list[dict]:
+    return [{**c.attrib, "title": c.find(f"{SVG}title").text} for c in tree(svg).iter(f"{SVG}circle")]
+
+
+DOT_SERIES = ["to ready", "to merge", "owner wait"]
+
+
+def test_dots_circles_and_median():
+    """1 circle with a title for each value, the legend of stacked and 1 mark line at the median."""
+    rows = [("a", [(1.0, "1.00"), (2.0, "2.00"), (0.0, "0.00")]), ("b", [(2.0, "2.00"), (None, "no data"), (1.0, "1")]),
+            ("c", [(9.0, "9.00"), (10.0, "10.00"), (3.0, "3.00")])]
+    svg = charts.dots("Lead time", "Hours of each item", DOT_SERIES, rows, 2.0)  # the median of 1, 2, 9; the mean 4
+    root = tree(svg)
+    assert root.find(f"{SVG}title").text == "Lead time" and root.find(f"{SVG}desc").text == "Hours of each item"
+    assert texts(svg)[:3] == DOT_SERIES  # the legend, as stacked has it
+    legend = [r.get("class") for r in root.iter(f"{SVG}rect")]
+    assert legend == ["s1", "s2", "s3"]
+    assert texts(svg)[3:] == ["a", "b", "c"]
+    dots = circles(svg)
+    assert [(c["class"], c["title"]) for c in dots] == [
+        ("s1", "a to ready: 1.00"), ("s2", "a to merge: 2.00"), ("s3", "a owner wait: 0.00"),
+        ("s1", "b to ready: 2.00"), ("s3", "b owner wait: 1"),
+        ("s1", "c to ready: 9.00"), ("s2", "c to merge: 10.00"), ("s3", "c owner wait: 3.00")]
+    xs = [float(c["cx"]) for c in dots]
+    assert xs[0] == xs[1] == xs[2] < xs[3] == xs[4] < xs[5]  # 1 column a row, left to right
+    y = {c["title"]: float(c["cy"]) for c in dots}
+    assert y["a owner wait: 0.00"] == charts.BASE and y["c to merge: 10.00"] == charts.BASE - charts.COL_H
+    assert y["a to ready: 1.00"] == pytest.approx(charts.BASE - charts.COL_H / 10)
+    marks = [e for e in root.iter(f"{SVG}line") if e.get("class") == "mark"]
+    assert len(marks) == 1
+    assert float(marks[0].get("y1")) == float(marks[0].get("y2")) == y["b to ready: 2.00"]  # the median, not the mean
+    assert float(marks[0].get("x1")) < xs[0] and float(marks[0].get("x2")) > xs[-1]
+    assert inside(svg) == charts.BASE + 36
+    for e in root.iter():  # no colour and no style: the classes take theirs from STYLE
+        assert tag(e) != "style"
+        assert not {"fill", "stroke", "style", "href", "color"} & set(e.attrib), e.attrib
+        for v in [*e.attrib.values(), e.text or ""]:
+            assert not COLOUR.search(v), v
+    assert {e.get("class") for e in root.iter() if e.get("class")} == {"chart", "mark", "s1", "s2", "s3"}
+
+
+def test_dots_escape():
+    svg = charts.dots("<t>&", "<d>", ["<s>&"], [("<b>&", [(1.0, "<v>")])], 1.0)
+    assert "&lt;b&gt;&amp;" in svg and "&lt;s&gt;&amp;" in svg and "&lt;v&gt;" in svg and "&lt;t&gt;&amp;" in svg
+    assert "&lt;d&gt;" in svg
+    assert circles(svg)[0]["title"] == "<b>& <s>&: <v>"  # parsed back: escaped once
+    assert texts(svg) == ["<s>&", "<b>&"]
+
+
+def test_dots_none_and_nan():
+    inf, nan = float("inf"), float("nan")
+    rows = [("a", [(None, "no data"), (nan, "nan")]), ("b", [(inf, "inf"), (4.0, "4.00")])]
+    svg = charts.dots("t", "d", ["x", "y"], rows, None)
+    assert [c["title"] for c in circles(svg)] == ["b y: 4.00"]
+    assert float(circles(svg)[0]["cy"]) == charts.BASE - charts.COL_H  # inf does not move the axis end
+    assert "<line" not in svg  # no median, no line
+    assert "<line" not in charts.dots("t", "d", ["x"], [("a", [(1.0, "1")])], nan)
+    assert "nan" not in svg.replace(">nan<", "").replace(": nan<", "") and "inf\"" not in svg
+    empty = charts.dots("t", "d", ["x"], [], None)
+    assert inside(empty) == charts.BASE + 36 and not circles(empty)
+
+
+def test_dots_one_row():
+    one = charts.dots("t", "d", ["x"], [("a", [(2.0, "2.00")])], 2.0)
+    twenty = charts.dots("t", "d", ["x"], [(f"i{n}", [(float(n), "v")]) for n in range(20)], 9.5)
+    assert inside(one) == inside(twenty) == charts.BASE + 36  # a fixed height
+    assert float(circles(one)[0]["cx"]) == charts.WIDTH / 2  # 1 item is in the middle
+    line = tree(one).find(f"{SVG}line")
+    assert float(line.get("y1")) == charts.BASE - charts.COL_H
+    assert len(circles(twenty)) == 20  # 0 is drawn on the base line

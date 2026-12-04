@@ -6,6 +6,7 @@ from __future__ import annotations
 import hashlib
 import html
 import json
+import os
 import re
 import shutil
 import socket
@@ -20,12 +21,13 @@ import pytest
 from conftest import ROOT
 
 from wb import charts, pages, state, theme
+from wb.run import start_token
 from wb.cli import main
 from wb_fakes import make_cfg
 
 BUILT = "2026-11-01T12:00:00Z"
 BUILT_AT = f'<time datetime="{BUILT}">Nov 1, 12:00 PM UTC</time>'  # with no pages.time_zone
-THEME_ID = "fake.theme_key-1"  # the theme key of pages.theme_key; the real one is private config
+KEY = "fake.theme_key-1"  # the theme key of pages.theme_key; the real one is private config
 
 
 def item(cfg, item_id, stage, status, **fields):
@@ -52,7 +54,7 @@ def home(tmp_path, monkeypatch):
     return cfg, personas
 
 
-def run(cfg, personas, out, key=THEME_ID) -> int:
+def run(cfg, personas, out, key=KEY) -> int:
     return main(["pages", "--out", str(out)], cfg={**cfg, "pages": {"theme_key": key}}, personas=personas)
 
 
@@ -76,16 +78,16 @@ def test_the_state_page_counts_and_links(home, tmp_path):
     text = read(out)
     assert f"<p>Built at {BUILT_AT}.</p>" in text
     assert "<p>Items: 5</p>" in text
-    for line in (tile("running", '<a class="count" href="status-running.html">2</a>'),
+    for line in (tile("ready to build", '<a class="count" href="status-ready-to-build.html">2</a>'),
                  tile("waiting", '<a class="count" href="status-waiting.html">1</a>'),
-                 tile("ready", '<a class="count" href="status-ready.html">1</a>'),
+                 tile("gate pending", '<a class="count" href="status-gate-pending.html">1</a>'),
                  tile("unreadable", '<span class="count">1</span>'),
                  tile("spec-check", '<a class="count" href="stage-spec-check.html">1</a>'),
                  tile("build", '<a class="count" href="stage-build.html">2</a>'),
                  tile("review", '<span class="count">0</span>'), tile("rework", '<span class="count">0</span>'),
                  tile("delivery", '<a class="count" href="stage-delivery.html">1</a>')):
         assert line in text, line
-    for link in ("status-running", "status-waiting", "status-ready", "stage-spec-check", "stage-build",
+    for link in ("status-ready-to-build", "status-waiting", "status-gate-pending", "stage-spec-check", "stage-build",
                  "stage-delivery"):
         assert (out / f"{link}.html").is_file(), link
 
@@ -99,20 +101,20 @@ def test_the_breakout_pages_rows(home, tmp_path):
     assert run(*home, out) == 0
     assert sorted(p.name for p in out.iterdir()) == [
         pages.MARKER, "index.html", "results.html", "stage-build.html", "stage-delivery.html", "stage-spec-check.html",
-        "status-ready.html", "status-running.html", "status-waiting.html"]
-    running = [f"<tr><td>10</td>{badge('build')}{badge('running')}<td>0 / 2</td><td>7.25 / 100</td>"
+        "status-gate-pending.html", "status-ready-to-build.html", "status-waiting.html", "tokens.html", "waits.json"]
+    running = [f"<tr><td>10</td>{badge('build')}{badge('ready to build')}<td>0 / 2</td><td>7.25 / 100</td>"
                "<td>1.00 / 4</td></tr>",
-               f"<tr><td>3</td>{badge('build')}{badge('running')}<td>1 / 2</td><td>2.50 / 100</td>"
+               f"<tr><td>3</td>{badge('build')}{badge('ready to build')}<td>1 / 2</td><td>2.50 / 100</td>"
                "<td>0.50 / 4</td></tr>"]
-    assert rows(read(out, "status-running.html")) == running
+    assert rows(read(out, "status-ready-to-build.html")) == running
     assert rows(read(out, "stage-build.html")) == running
     waiting = [f"<tr><td>2</td>{badge('spec-check')}{badge('waiting')}<td>0 / 2</td><td>0.00 / 100</td>"
                "<td>0.00 / 4</td></tr>"]
     assert rows(read(out, "status-waiting.html")) == waiting
     assert rows(read(out, "stage-spec-check.html")) == waiting
-    ready = [f"<tr><td>4</td>{badge('delivery')}{badge('ready')}<td>2 / 2</td><td>40.00 / 100</td>"
+    ready = [f"<tr><td>4</td>{badge('delivery')}{badge('gate pending')}<td>2 / 2</td><td>40.00 / 100</td>"
              "<td>2.00 / 4</td></tr>"]
-    assert rows(read(out, "status-ready.html")) == ready
+    assert rows(read(out, "status-gate-pending.html")) == ready
     assert rows(read(out, "stage-delivery.html")) == ready
 
 
@@ -124,17 +126,17 @@ def test_a_limit_with_no_value_shows_no_data(home, tmp_path):
     state.save(cfg, st)
     out = tmp_path / "pages"
     assert run(cfg, personas, out) == 0
-    assert rows(read(out, "status-ready.html")) == [
-        f"<tr><td>4</td>{badge('delivery')}{badge('ready')}<td>no data / 2</td><td>40.00 / no data</td>"
+    assert rows(read(out, "status-gate-pending.html")) == [
+        f"<tr><td>4</td>{badge('delivery')}{badge('gate pending')}<td>no data / 2</td><td>40.00 / no data</td>"
         "<td>2.00 / 4</td></tr>"]
 
 
-def test_the_state_page_states_running_and_ready(home, tmp_path):
+def test_the_state_page_states_each_derived_state(home, tmp_path):
     out = tmp_path / "pages"
     assert run(*home, out) == 0
     text = read(out)
-    assert "<p><code>running</code> means that the next step can start; it does not show a live process.</p>" in text
-    assert "<p><code>ready</code> does not show a merge.</p>" in text
+    assert "<p><code>running</code>: a live process runs a step.</p>" in text
+    assert "<p><code>merged</code>: merged, with no open live step.</p>" in text
 
 
 def test_a_new_build_replaces_the_old_folder(home, tmp_path):
@@ -160,7 +162,7 @@ def test_unreadable_item_is_counted_and_the_build_continues(home, tmp_path):
     assert run(cfg, personas, out) == 0
     text = read(out)
     assert "<p>Items: 9</p>" in text and tile("unreadable", '<span class="count">5</span>') in text
-    assert tile("running", '<a class="count" href="status-running.html">2</a>') in text
+    assert tile("ready to build", '<a class="count" href="status-ready-to-build.html">2</a>') in text
 
 
 def test_an_empty_folder_takes_the_pages(home, tmp_path):
@@ -423,8 +425,9 @@ def test_results_figures(results_home, tmp_path):
     assert '<a href="results.html">Results</a>' in read(out)
     text = read(out, "results.html")
     assert [g for g in re.findall(r"<h2>(.*?)</h2>", text)] == [
-        "Key figures", "Delivered per week", "USD per week by role", "Budget use", "Waits",
-        "Throughput", "Cost and time", "Quality", "Waits"]
+        "Summary", "Key figures", "Delivered per week", "USD per week by role", "Budget use", "Waits", "Lead time",
+        "Rounds", "Model and cache mix", "Step health", "Findings by severity", "Throughput", "Cost and time", "Quality", "Waits",
+        "Builders", "Low builder trial", "Builder trial"]
     assert measure(text, "Items that reached delivery, by ISO week") == [["2026-W43", "1"], ["2026-W44", "1"]]
     assert measure(text, "Items at each stage") == [["spec-check", "1"], ["build", "2"], ["review", "8"],
                                                    ["rework", "0"], ["delivery", "2"]]
@@ -460,8 +463,9 @@ def test_results_fall_back_to_counters(results_home, tmp_path):
     assert tiers[0] == ["all", "13", "43.75", "3.37", "4.00", "0.31"]
     assert tiers[3] == ["Medium", "2", "12.50", "6.25", "2.50", "1.25"]
     assert measure(text, "The wait of each waiting item") == [["w1", "2", "3.00"], ["w2", "1", "0.50"]]
-    assert rows(read(out, "status-ready.html"))[0] == (
-        f"<tr><td>d1</td>{badge('delivery')}{badge('ready')}<td>0 / 2</td><td>7.50 / 100</td><td>0.50 / 4</td></tr>")
+    assert rows(read(out, "status-gate-pending.html"))[0] == (
+        f"<tr><td>d1</td>{badge('delivery')}{badge('gate pending')}<td>0 / 2</td><td>7.50 / 100</td>"
+        "<td>0.50 / 4</td></tr>")
 
 
 def test_results_no_data(tmp_path, monkeypatch):
@@ -536,8 +540,10 @@ def dash_home(tmp_path, monkeypatch):
 
 
 def key_figures(text: str) -> list[tuple]:
-    """The tiles of the Key figures card, which must be the first section in main."""
+    """The tiles of the Key figures card, which must be the first section in main after the Summary card."""
     main = text.split("<main>\n")[1].split("</h1>\n", 1)[1]
+    assert main.startswith('<section class="card">\n<h2>Summary</h2>\n')
+    main = main.split("</section>\n", 1)[1]
     assert main.startswith('<section class="card">\n<h2>Key figures</h2>\n<ul class="tiles">\n')
     part = main.split("</section>")[0]
     tiles = re.findall(r'<li><span>(.*?)</span> <span class="count">(.*?)</span></li>', part)
@@ -570,7 +576,8 @@ def test_results_kpi_tiles_with_no_input(tmp_path, monkeypatch):
         ("Rework-free, 7 days", "no data"), ("Rework-free, 30 days", "no data"), ("Waiting now", "0")]
 
 
-GRAPHS = ["Delivered per week", "USD per week by role", "Budget use", "Waits"]
+GRAPHS = ["Delivered per week", "USD per week by role", "Budget use", "Waits", "Lead time", "Rounds",
+          "Model and cache mix", "Step health", "Findings by severity"]
 WEEKS = [f"2026-W{w}" for w in range(33, 45)]  # the 12 ISO weeks up to the week of BUILT
 
 
@@ -598,8 +605,8 @@ def test_results_graphs_and_their_tables(dash_home, tmp_path):
     out = tmp_path / "pages"
     assert run(*dash_home, out) == 0
     text = read(out, "results.html")
-    assert re.findall(r'<section class="card">\n<h2>(.*?)</h2>', text)[:5] == ["Key figures", *GRAPHS]
-    assert text.count("<svg ") == 4
+    assert re.findall(r'<section class="card">\n<h2>(.*?)</h2>', text)[:11] == ["Summary", "Key figures", *GRAPHS]
+    assert text.count("<svg ") == 11
     svg, table = graph(text, "Delivered per week")
     assert table[-5:] == [["2026-W40", "1", "a4"], ["2026-W41", "0", ""], ["2026-W42", "1", "a7"],
                           ["2026-W43", "1", "a2"], ["2026-W44", "2", "a1, a3"]]  # not a5: not at delivery
@@ -680,9 +687,10 @@ def test_results_measures_are_cards(results_home, tmp_path):
     assert run(*results_home, out) == 0
     text = read(out, "results.html")
     cards = re.findall(r'<section class="card">\n<h2>(.*?)</h2>\n(.*?)</section>\n', text, re.S)
-    assert text.count("<section") == len(cards) == 9 and text.split("</section>\n")[-1].startswith("</main>")
-    assert [h for h, _ in cards[5:]] == ["Throughput", "Cost and time", "Quality", "Waits"]
-    for group, body in cards[5:]:
+    assert text.count("<section") == len(cards) == 18 and text.split("</section>\n")[-1].startswith("</main>")
+    assert [h for h, _ in cards[11:]] == ["Throughput", "Cost and time", "Quality", "Waits", "Builders",
+                                         "Low builder trial", "Builder trial"]
+    for group, body in cards[11:15]:
         titles = [m([], None)[0] for g, m in pages.MEASURES if g == group]  # each measure keeps its h3 and table
         assert re.findall(r"<h3>(.*?)</h3>", body) == titles and len(titles) == 2, group
         assert body.count("<table>") + body.count("<p>None.</p>") == len(titles), group
@@ -729,7 +737,41 @@ class Tags(HTMLParser):
 
 PAGE_OR_PR = (r"[a-z-]+\.html|https://github\.com/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+/pull/[1-9][0-9]*"
               r"|https://ado\.example/proj/_workitems/edit/[1-9][0-9]*")  # the fake ADO base
-SCRIPTS = tuple(f"<script>{s}</script>" for s in theme.scripts(THEME_ID))
+PRESENTER_SRC = re.compile(r"data:image/(?:svg\+xml|png);base64,[A-Za-z0-9+/=]+")
+SCRIPTS = tuple(f"<script>{s}</script>" for s in theme.scripts(KEY))
+
+
+def _without_presenter_img(name: str, found: list[tuple[str, list[tuple[str, str | None]]]]) -> list[tuple[str, list[tuple[str, str | None]]]]:
+    """Strip the single board-presenter <img> on index.html; every other img or page stays intact."""
+    if name != "index.html":
+        return found
+    keep, presenters = [], 0
+    for tag, attrs in found:
+        attr_map = dict(attrs)
+        if (
+            tag == "img"
+            and len(attr_map) == len(attrs)
+            and set(attr_map) == {"class", "src", "alt"}
+            and attr_map["class"] == "board-presenter"
+            and attr_map["alt"] == pages.PRESENTER_ALT
+            and attr_map["src"] is not None
+            and PRESENTER_SRC.fullmatch(attr_map["src"])
+        ):
+            presenters += 1
+        else:
+            keep.append((tag, attrs))
+    assert presenters == 1, (name, presenters)
+    return keep
+
+
+def empty_board() -> str:
+    img = pages._presenter_img()
+    assert img.startswith('<img class="board-presenter" src="data:image/svg+xml;base64,')
+    return (
+        '<div class="board-body">\n<div class="board-table">\n'
+        '<p>No active Mr Meeseeks work.</p>\n</div>\n'
+        f'{img}</div>\n'
+    )
 
 
 def no_theme(text: str) -> str:
@@ -744,24 +786,25 @@ def no_theme(text: str) -> str:
 def test_pages_hold_no_script_form_or_link(evil, tmp_path, conf):
     out = tmp_path / "pages"
     assert run_conf(*evil, out, **(ROWS_CONF if conf == "rows" else conf)) == 0
-    files = sorted(f for f in out.iterdir() if f.name != pages.MARKER)
-    assert [f.name for f in files] == ["index.html", "results.html", "stage-build.html", "stage-review.html",
-                                       "stage-spec-check.html", "status-waiting.html"]
-    for f in files:
+    assert sorted(f.name for f in out.iterdir() if f.name != pages.MARKER) == [
+        "index.html", "results.html", "stage-build.html", "stage-review.html", "stage-spec-check.html",
+        "status-build-blocked.html", "status-spec-blocked.html", "status-waiting.html", "tokens.html", "waits.json"]
+    for f in sorted(out.glob("*.html")):
         text = no_theme(f.read_text(encoding="utf-8"))
         assert "<script" not in text.lower() and "<form" not in text.lower(), f.name
         tags = Tags()
         tags.feed(text)
-        assert not {"script", "form", "iframe", "img"} & {t for t, _ in tags.found}, f.name
-        links = [v for _, attrs in tags.found for k, v in attrs if k in ("href", "src", "action")]
+        found = _without_presenter_img(f.name, tags.found)
+        assert not {"script", "form", "iframe", "img"} & {t for t, _ in found}, f.name
+        links = [v for _, attrs in found for k, v in attrs if k in ("href", "src", "action")]
         assert links and all(re.fullmatch(PAGE_OR_PR, v) for v in links), (f.name, links)
 
 
 def test_each_page_carries_the_theme_scripts_and_buttons(home, tmp_path):
     out = tmp_path / "pages"
     assert run(*home, out) == 0
-    files = sorted(f for f in out.iterdir() if f.name != pages.MARKER)
-    assert len(files) == 8
+    files = sorted(out.glob("*.html"))
+    assert len(files) == 9
     head, control = SCRIPTS
     for f in files:
         text = f.read_text(encoding="utf-8")
@@ -776,7 +819,7 @@ def test_each_page_carries_the_theme_scripts_and_buttons(home, tmp_path):
 def test_each_page_has_1_header_bar(home, tmp_path):
     out = tmp_path / "pages"
     assert run(*home, out) == 0
-    for f in sorted(f for f in out.iterdir() if f.name != pages.MARKER):
+    for f in sorted(out.glob("*.html")):
         text = f.read_text(encoding="utf-8")
         assert text.count("<header") == 1 and text.count("</header>") == 1, f.name
         bar = text.split("<header>\n")[1].split("</header>")[0]
@@ -794,13 +837,14 @@ def test_with_no_key_a_page_has_no_script_and_no_theme_group(home, tmp_path, con
         cfg["pages"] = {"theme_key": ""} if conf == "empty" else {}
     out = tmp_path / "pages"
     assert main(["pages", "--out", str(out)], cfg=cfg, personas=personas) == 0
-    files = sorted(f for f in out.iterdir() if f.name != pages.MARKER)
-    assert len(files) == 8
+    files = sorted(out.glob("*.html"))
+    assert len(files) == 9
     for f in files:
         text = f.read_text(encoding="utf-8")
         assert "<script" not in text and "data-theme-choice" not in text and 'aria-label="Theme"' not in text.split(
             "<style>")[0] + text.split("</style>")[1], f.name
-        assert ('<header>\n<nav><a href="index.html">State</a> <a href="results.html">Results</a></nav>\n'
+        assert ('<header>\n<nav><a href="index.html">State</a> <a href="results.html">Results</a>'
+                ' <a href="tokens.html">Tokens</a></nav>\n'
                 f"<p>Built at {BUILT_AT}.</p>\n</header>\n") in text, f.name
 
 
@@ -817,7 +861,7 @@ def test_a_bad_theme_key_is_a_usage_error_and_keeps_dir(home, tmp_path, capsys, 
     assert [p.name for p in out.iterdir()] == ["marker"]
 
 
-TILE =re.compile(r'<li><span>([a-z-]+)</span> (?:<a class="count" href="([a-z-]+\.html)">(\d+)</a>'
+TILE =re.compile(r'<li><span>([a-z -]+)</span> (?:<a class="count" href="([a-z-]+\.html)">(\d+)</a>'
                   r'|<span class="count">(\d+)</span>)</li>')
 
 
@@ -827,8 +871,11 @@ def test_the_state_counts_are_tiles_in_a_grid(home, tmp_path):
     text = read(out)
     grids = re.findall(r'<ul class="tiles">\n(.*?)\n</ul>', text, re.S)
     assert [[TILE.fullmatch(t).groups() for t in g.split("\n")] for g in grids] == [
-        [("running", "status-running.html", "2", None), ("waiting", "status-waiting.html", "1", None),
-         ("ready", "status-ready.html", "1", None), ("unreadable", None, None, "1")],
+        [("queued", None, None, "0"), ("ready to build", "status-ready-to-build.html", "2", None),
+         ("running", None, None, "0"), ("build blocked", None, None, "0"), ("spec blocked", None, None, "0"),
+         ("waiting", "status-waiting.html", "1", None), ("gate pending", "status-gate-pending.html", "1", None),
+         ("merge pending", None, None, "0"), ("deploy blocked", None, None, "0"), ("merged", None, None, "0"),
+         ("unreadable", None, None, "1")],
         [("spec-check", "stage-spec-check.html", "1", None), ("build", "stage-build.html", "2", None),
          ("review", None, None, "0"), ("rework", None, None, "0"), ("delivery", "stage-delivery.html", "1", None)]]
     assert re.search(r"\.tiles \{ display: grid; grid-template-columns: repeat\(auto-fill, minmax\(", pages.STYLE)
@@ -839,22 +886,22 @@ def test_the_owner_sections_and_the_counts_are_cards(owner, tmp_path):
     assert run(*owner, out) == 0
     text = read(out)
     cards = re.findall(r'<section class="card">\n<h2>(.*?)</h2>\n(.*?)</section>\n', text, re.S)
-    assert [h for h, _ in cards] == ["Needs your input", "Needs merge", "Steps outside wb", "Queued",
-                                     "Status", "Stage"]
-    assert text.count("<section") == 6 and text.count("</section>") == 6 and text.count("<h2>") == 6
-    assert '<ul class="tiles">' in cards[4][1] and '<ul class="tiles">' in cards[5][1]
-    assert text.split("</section>\n")[-1].startswith("<p><code>running</code> means")  # the notes below Stage
+    assert [h for h, _ in cards] == ["Active work", "Needs your input", "Needs merge", "Needs Human interaction",
+                                     "Queued", "Status", "Stage", "Usage", "Waits"]
+    assert text.count("<section") == 9 and text.count("</section>") == 9 and text.count("<h2>") == 9
+    assert '<ul class="tiles">' in cards[5][1] and '<ul class="tiles">' in cards[6][1]
+    assert text.split("</section>\n")[-1].startswith("<p><code>queued</code>: ")  # the notes below Waits
 
 
 def test_the_stage_and_status_cells_are_badges(results_home, tmp_path):
     out = tmp_path / "pages"
     assert run(*results_home, out) == 0
     breakouts = sorted(f.name for f in out.glob("st*-*.html"))
-    assert len(breakouts) == 7 and sum(len(rows(read(out, name))) for name in breakouts) == 26
+    assert len(breakouts) == 8 and sum(len(rows(read(out, name))) for name in breakouts) == 26
     for name in breakouts:
         for r in rows(read(out, name)):
             cells = re.findall(r"<td>(.*?)</td>", r)
-            assert [re.fullmatch(r'<span class="badge">[a-z-]+</span>', c) is not None for c in cells] == [
+            assert [re.fullmatch(r'<span class="badge">[a-z -]+</span>', c) is not None for c in cells] == [
                 False, True, True, False, False, False], (name, r)
     part = read(out, "results.html").split("<h3>Items at each stage</h3>\n")[1].split("</table>")[0]
     assert re.findall(r"<tr><td>(.*?)</td><td>(\d+)</td></tr>", part) == [
@@ -997,7 +1044,7 @@ def test_options_from_blocked_reply(tmp_path, reply, expected):
 
 
 def test_options_from_the_stream_of_a_claude_step(tmp_path):
-    """The reply reader of the pages gives the final text of the adapter, with its blank lines at the end."""
+    """The reply reader gives the final text of the adapter, with its blank lines at the end."""
     cfg, _ = make_cfg(tmp_path)
     q = blocked(cfg, "b1", "")["question"]
     claude = json.loads((ROOT / "tests" / "fixtures" / "runner" / "claude-result.json").read_text(encoding="utf-8"))
@@ -1041,8 +1088,8 @@ STOPPED = "The build stopped: BUILD: BLOCKED - the owner picks the store"
 
 
 def run_url(cfg, personas, out, url=URL, **conf) -> int:
-    return main(["pages", "--out", str(out), "--answer-url", url],
-                cfg={**cfg, "pages": {"theme_key": THEME_ID, **conf}}, personas=personas)
+    return main(["pages", "--out", str(out), "--answer-url", url], cfg={**cfg, "pages": {"theme_key": KEY, **conf}},
+                personas=personas)
 
 
 def forms(text: str) -> list[list[tuple]]:
@@ -1132,11 +1179,10 @@ def mixed(waits):
 
 def all_tags(out) -> dict:
     found = {}
-    for f in sorted(out.iterdir()):
-        if f.name != pages.MARKER:
-            tags = Tags()
-            tags.feed(no_theme(f.read_text(encoding="utf-8")))
-            found[f.name] = tags.found
+    for f in sorted(out.glob("*.html")):
+        tags = Tags()
+        tags.feed(no_theme(f.read_text(encoding="utf-8")))
+        found[f.name] = tags.found
     return found
 
 
@@ -1170,6 +1216,8 @@ def test_the_pages_hold_no_script_and_the_only_form_target_is_url(mixed, tmp_pat
         assert not [k for _, attrs in found for k, _ in attrs if k.startswith("on")], name
         actions = [v for t, attrs in found for k, v in attrs if k in ("action", "formaction")]
         assert actions == ([URL] if name == "index.html" else []), name
+        found = _without_presenter_img(name, found)
+        assert not {"img"} & {t for t, _ in found}, name
         links = [v for _, attrs in found for k, v in attrs if k in ("href", "src")]
         assert all(re.fullmatch(r"[a-z-]+\.html", v) for v in links), (name, links)
 
@@ -1289,10 +1337,12 @@ def test_a_bad_feed_does_not_stop_the_build(home, tmp_path, raw):
     out = tmp_path / "pages"
     assert run(cfg, personas, out) == 0
     text = read(out)
-    assert ("<p>Items: 5</p>\n<p>Needs your input: 1. Needs merge: not known. Steps outside wb: 0."
+    assert ('<p>Items: 5</p>\n<section class="card">\n<h2>Active work</h2>\n'
+            f'{empty_board()}</section>\n'
+            '<p>Needs your input: 1. Needs merge: not known. Needs Human interaction: 0.'
             ' Queued: 0. No owner feed.</p>\n<section class="card">\n<h2>Needs your input</h2>\n') in text
     assert ('<h2>Needs merge</h2>\n<p>No owner feed: merges are not known.</p>\n</section>\n<section class="card">\n'
-            "<h2>Steps outside wb</h2>") in text
+            "<h2>Needs Human interaction</h2>") in text
 
 
 @pytest.fixture
@@ -1327,7 +1377,9 @@ def test_the_4_sections(owner, tmp_path):
     out = tmp_path / "pages"
     assert run(*owner, out) == 0
     text = read(out)
-    assert (f"<p>Items: 10</p>\n<p>Needs your input: 3. Needs merge: 4. Steps outside wb: 1. Queued: 2."
+    assert ('<p>Items: 10</p>\n<section class="card">\n<h2>Active work</h2>\n'
+            f'{empty_board()}</section>\n'
+            f"<p>Needs your input: 3. Needs merge: 4. Needs Human interaction: 1. Queued: 2."
             f' Owner feed written at {WRITTEN_AT}.</p>\n<section class="card">\n<h2>Needs your input</h2>\n') in text
     assert text.index("<h2>Queued</h2>") < text.index("<h2>Status</h2>")
     assert ids(owner_part(text, "Needs your input")) == ["a1", "a2", "a3"]
@@ -1336,7 +1388,7 @@ def test_the_4_sections(owner, tmp_path):
     assert owner_part(text, "Needs merge") == (
         '<ul>\n<li>r1: <a href="https://github.com/o/r/pull/7">PR 7</a></li>\n<li>r2: No recorded PR.</li>\n'
         "<li>r3: No recorded PR.</li>\n<li>r5: No recorded PR.</li>\n</ul>\n")
-    assert owner_part(text, "Steps outside wb") == "<ul>\n<li>s1: &lt;script&gt;&quot;x</li>\n</ul>\n"
+    assert owner_part(text, "Needs Human interaction") == "<ul>\n<li>s1: &lt;script&gt;&quot;x</li>\n</ul>\n"
     assert owner_part(text, "Queued") == (
         "<h3>a4: case 2</h3>\n<p>Queued: &lt;script&gt;&quot;x</p>\n<pre>Case 2?</pre>\n" + ANSWER.format("a4") + "\n"
         "<h3>a5: case 2</h3>\n<p>Queued: no after</p>\n<pre>Case 2?</pre>\n" + ANSWER.format("a5") + "\n")
@@ -1349,11 +1401,11 @@ def test_with_no_feed_a_hold_stays_queued_and_merges_are_not_known(owner, tmp_pa
     out = tmp_path / "pages"
     assert run(cfg, personas, out) == 0
     text = read(out)
-    assert ("<p>Needs your input: 2. Needs merge: not known. Steps outside wb: 0. Queued: 3."
+    assert ("<p>Needs your input: 2. Needs merge: not known. Needs Human interaction: 0. Queued: 3."
             " No owner feed.</p>\n") in text
     assert ids(owner_part(text, "Needs your input")) == ["a1", "a3"]
     assert owner_part(text, "Needs merge") == "<p>No owner feed: merges are not known.</p>\n"
-    assert owner_part(text, "Steps outside wb") == "<p>No step outside wb.</p>\n"
+    assert owner_part(text, "Needs Human interaction") == "<p>No step outside wb.</p>\n"
     assert ids(owner_part(text, "Queued")) == ["a2", "a4", "a5"]
     assert "<p>Queued: after d1</p>" in sections(text)["a2"]
 
@@ -1379,7 +1431,7 @@ def test_empty_sections_say_so(tmp_path, monkeypatch):
     card = '</section>\n<section class="card">\n'
     assert ("<h2>Needs your input</h2>\n<p>No item needs your input.</p>\n"
             f"{card}<h2>Needs merge</h2>\n<p>No item waits for a merge.</p>\n"
-            f"{card}<h2>Steps outside wb</h2>\n<p>No step outside wb.</p>\n"
+            f"{card}<h2>Needs Human interaction</h2>\n<p>No step outside wb.</p>\n"
             f"{card}<h2>Queued</h2>\n<p>No queued wait.</p>\n{card}<h2>Status</h2>\n") in text
 
 
@@ -1394,13 +1446,14 @@ def test_the_only_new_link_is_a_pr_link(owner, tmp_path):
     out = tmp_path / "pages"
     assert run(cfg, personas, out) == 0
     for name, found in all_tags(out).items():
+        found = _without_presenter_img(name, found)
         assert not {"script", "form", "iframe", "img"} & {t for t, _ in found}, name
         links = [v for _, attrs in found for k, v in attrs if k in ("href", "src", "action")]
         assert all(re.fullmatch(PAGE_OR_PR, v) for v in links), (name, links)
         pr7, pr9 = "https://github.com/o/r/pull/7", "https://github.com/o/r/pull/9"  # r4 is done: not on index
         assert [v for v in links if not v.endswith(".html")] == {  # the PR next to each id
             "index.html": [pr7], "results.html": [pr7, pr9], "stage-delivery.html": [pr7, pr9],
-            "status-ready.html": [pr7, pr9]}.get(name, []), name
+            "status-gate-pending.html": [pr7, pr9]}.get(name, []), name
     assert "<li>r3: No recorded PR.</li>" in read(out)
 
 
@@ -1436,7 +1489,7 @@ def test_section_order(tmp_path):
     text = read(out)
     assert ids(owner_part(text, "Needs merge")) == ["m6", "m5", "m2", "m1", "m3", "m4", "m7", "m0"]
     assert ids(owner_part(text, "Needs your input")) == ["w1", "w2", "w3"]  # blocks, then priority, then id
-    assert ids(owner_part(text, "Steps outside wb")) == ["s2", "s0", "s1"]
+    assert ids(owner_part(text, "Needs Human interaction")) == ["s2", "s0", "s1"]
     assert ids(owner_part(text, "Queued")) == ["q1", "q2"]
 
 
@@ -1450,7 +1503,7 @@ def ado(n) -> str:
 
 
 def run_conf(cfg, personas, out, **conf) -> int:
-    return main(["pages", "--out", str(out)], cfg={**cfg, "pages": {"theme_key": THEME_ID, **conf}}, personas=personas)
+    return main(["pages", "--out", str(out)], cfg={**cfg, "pages": {"theme_key": KEY, **conf}}, personas=personas)
 
 
 @pytest.fixture
@@ -1474,7 +1527,7 @@ def test_ado_link_in_each_id_place(linked, tmp_path):
     text = read(out)
     assert f"<h3>{ado(12)}: case 2</h3>" in text
     assert f"<li>{ado(34)}: No recorded PR.</li>" in owner_part(text, "Needs merge")
-    assert owner_part(text, "Steps outside wb") == (
+    assert owner_part(text, "Needs Human interaction") == (
         f"<ul>\n<li>{ado(56)}: Renew the key.</li>\n<li>s1: t</li>\n</ul>\n")
     assert "python -m wb answer 12 --file" in text  # a command keeps the plain id
     assert rows(read(out, "status-waiting.html"))[0].startswith(f"<tr><td>{ado(12)}</td>")
@@ -1488,7 +1541,7 @@ def test_ado_link_in_each_id_place(linked, tmp_path):
 def test_a_letter_id_or_leading_zero_is_plain(linked, tmp_path):
     out = tmp_path / "pages"
     assert run_conf(*linked, out, ado_url=ADO) == 0
-    running = read(out, "status-running.html")
+    running = read(out, "status-ready-to-build.html")
     assert [r.split("</td>")[0] for r in rows(running)] == ["<tr><td>07", "<tr><td>x7"]
     for f in out.iterdir():
         assert "edit/x7" not in f.read_text(encoding="utf-8") and "edit/07" not in f.read_text(encoding="utf-8")
@@ -1574,8 +1627,8 @@ def test_the_pr_record_wins_over_the_feed(linked, tmp_path):
     assert run_conf(cfg, personas, out, ado_url=ADO) == 0
     text = read(out)
     assert owner_part(text, "Needs merge") == f"<ul>\n<li>{ado(34)}: {pr('o/r', 5)}</li>\n</ul>\n"  # 1 PR link
-    assert owner_part(text, "Steps outside wb") == f"<ul>\n<li>{ado(34)} {pr('o/r', 5)}: Tag it.</li>\n</ul>\n"
-    assert rows(read(out, "status-ready.html"))[0].startswith(f"<tr><td>{ado(34)} {pr('o/r', 5)}</td>")
+    assert owner_part(text, "Needs Human interaction") == f"<ul>\n<li>{ado(34)} {pr('o/r', 5)}: Tag it.</li>\n</ul>\n"
+    assert rows(read(out, "status-gate-pending.html"))[0].startswith(f"<tr><td>{ado(34)} {pr('o/r', 5)}</td>")
     assert "pull/9" not in "".join(f.read_text(encoding="utf-8") for f in out.iterdir())
 
 
@@ -1585,7 +1638,7 @@ def test_a_feed_pr_alone_links(linked, tmp_path):
     out = tmp_path / "pages"
     assert run_conf(cfg, personas, out) == 0  # with no ado_url: the PR link alone
     assert f"<li>34: {pr('o/r', 9)}</li>" in owner_part(read(out), "Needs merge")
-    assert rows(read(out, "status-ready.html"))[0].startswith(f"<tr><td>34 {pr('o/r', 9)}</td>")
+    assert rows(read(out, "status-gate-pending.html"))[0].startswith(f"<tr><td>34 {pr('o/r', 9)}</td>")
     assert measure(read(out, "results.html"), "The 10 items with the highest USD")[2] == [f"34 {pr('o/r', 9)}", "1.00"]
 
 
@@ -1597,7 +1650,7 @@ def test_an_int_id_gets_the_feed_pr(linked, tmp_path):
     write_feed(cfg, a_feed(items={"7": {"pr": 12}}))
     out = tmp_path / "pages"
     assert run_conf(cfg, personas, out) == 0
-    assert rows(read(out, "status-running.html"))[1].startswith(f"<tr><td>7 {pr('o/r', 12)}</td>")  # after 07
+    assert rows(read(out, "status-ready-to-build.html"))[1].startswith(f"<tr><td>7 {pr('o/r', 12)}</td>")  # after 07
 
 
 @pytest.mark.parametrize("records", [record(0), record(True), record("7"), record(1.5), record(-3), record(None),
@@ -1611,7 +1664,7 @@ def test_a_bad_pr_record_falls_back(linked, tmp_path, records, fed):
     write_feed(cfg, a_feed(items={"34": {"pr": 9}} if fed else {}))
     out = tmp_path / "pages"
     assert run_conf(cfg, personas, out) == 0
-    row = rows(read(out, "status-ready.html"))[0]
+    row = rows(read(out, "status-gate-pending.html"))[0]
     assert row.startswith(f"<tr><td>34 {pr('o/r', 9)}</td>" if fed else "<tr><td>34</td>")
     assert ("No recorded PR." in owner_part(read(out), "Needs merge")) is not fed
 
@@ -1628,7 +1681,7 @@ def test_2_items_link_to_2_repos(linked, tmp_path):
     results = read(out, "results.html")
     assert measure(results, "The wait of each waiting item") == [[f"{ado(12)} {pr('p/q', 3)}", "2", "3.00"]]
     assert measure(results, "Items at the round limit")[0] == [f"{ado(12)} {pr('p/q', 3)}", "2 / 2"]
-    assert rows(read(out, "status-ready.html"))[0].startswith(f"<tr><td>{ado(34)} {pr('o/r', 9)}</td>")
+    assert rows(read(out, "status-gate-pending.html"))[0].startswith(f"<tr><td>{ado(34)} {pr('o/r', 9)}</td>")
 
 
 def test_a_pr_with_no_github_remote_has_no_link(linked, tmp_path):
@@ -1638,7 +1691,7 @@ def test_a_pr_with_no_github_remote_has_no_link(linked, tmp_path):
     state.save(cfg, st)
     out = tmp_path / "pages"
     assert run_conf(cfg, personas, out) == 0
-    assert rows(read(out, "status-ready.html"))[0].startswith("<tr><td>34</td>")
+    assert rows(read(out, "status-gate-pending.html"))[0].startswith("<tr><td>34</td>")
     assert "<li>34: No recorded PR.</li>" in owner_part(read(out), "Needs merge")
 
 
@@ -1658,15 +1711,16 @@ def test_an_evil_state_gives_no_other_link(evil, tmp_path):
     assert run_conf(cfg, personas, out, ado_url=ADO) == 0
     seen = set()
     for name, found in all_tags(out).items():
-        assert not {"script", "form", "iframe", "img"} & {t for t, _ in found}, name
         assert not [k for _, attrs in found for k, _ in attrs if k.startswith("on")], name
+        found = _without_presenter_img(name, found)
+        assert not {"script", "form", "iframe", "img"} & {t for t, _ in found}, name
         links = [v for _, attrs in found for k, v in attrs if k in ("href", "src", "action")]
         assert all(re.fullmatch(PAGE_OR_PR, v) for v in links), (name, links)
         seen.update(v for v in links if not v.endswith(".html"))
     assert seen == {f"{ADO}21", f"{ADO}22", "https://github.com/o/r/pull/4"}  # 22: no GitHub remote, no PR link
 
 
-ZONE = "America/New_York"  # the tests need tzdata on Windows: the test extra of pyproject.toml
+CENTRAL = "America/North_Dakota/Center"  # the tests need tzdata on Windows: the test extra of pyproject.toml
 
 
 def shown(utc: str, local: str) -> str:
@@ -1674,14 +1728,14 @@ def shown(utc: str, local: str) -> str:
 
 
 @pytest.mark.parametrize("v,zone,expected", [
-    ("2026-11-01T12:00:00Z", ZONE, shown("2026-11-01T12:00:00Z", "Nov 1, 7:00 AM EST")),
-    ("2026-07-04T14:05:09Z", ZONE, shown("2026-07-04T14:05:09Z", "Jul 4, 10:05 AM EDT")),
-    ("2026-11-02T05:00:00Z", ZONE, shown("2026-11-02T05:00:00Z", "Nov 2, 12:00 AM EST")),  # midnight
-    ("2026-11-01T17:00:00Z", ZONE, shown("2026-11-01T17:00:00Z", "Nov 1, 12:00 PM EST")),  # noon
+    ("2026-11-01T12:00:00Z", CENTRAL, shown("2026-11-01T12:00:00Z", "Nov 1, 6:00 AM CST")),
+    ("2026-07-04T14:05:09Z", CENTRAL, shown("2026-07-04T14:05:09Z", "Jul 4, 9:05 AM CDT")),
+    ("2026-11-02T06:00:00Z", CENTRAL, shown("2026-11-02T06:00:00Z", "Nov 2, 12:00 AM CST")),  # midnight
+    ("2026-11-01T18:00:00Z", CENTRAL, shown("2026-11-01T18:00:00Z", "Nov 1, 12:00 PM CST")),  # noon
     ("2026-12-31T23:59:59Z", None, shown("2026-12-31T23:59:59Z", "Dec 31, 11:59 PM UTC")),
     ("2026-01-05T06:30:15.5-05:00", None, shown("2026-01-05T11:30:15Z", "Jan 5, 11:30 AM UTC")),  # to the second
-    ("2026-02-05T06:30:00", ZONE, shown("2026-02-05T06:30:00Z", "Feb 5, 1:30 AM EST")),  # no zone: UTC
-    ("0001-01-01T00:00:00Z", ZONE, "0001-01-01T00:00:00Z"),  # out of range in the zone: the text as it is
+    ("2026-02-05T06:30:00", CENTRAL, shown("2026-02-05T06:30:00Z", "Feb 5, 12:30 AM CST")),  # no zone: UTC
+    ("0001-01-01T00:00:00Z", CENTRAL, "0001-01-01T00:00:00Z"),  # out of range in the zone: the text as it is
 ])
 def test_the_local_time(v, zone, expected):
     from zoneinfo import ZoneInfo
@@ -1695,13 +1749,13 @@ def test_the_month_names_are_english():
 
 
 @pytest.mark.parametrize("zone,built,written", [
-    (ZONE, shown(BUILT, "Nov 1, 7:00 AM EST"), shown(WRITTEN, "Nov 1, 6:00 AM EST")),
+    (CENTRAL, shown(BUILT, "Nov 1, 6:00 AM CST"), shown(WRITTEN, "Nov 1, 5:00 AM CST")),
     ("", shown(BUILT, "Nov 1, 12:00 PM UTC"), shown(WRITTEN, "Nov 1, 11:00 AM UTC")),
     (None, shown(BUILT, "Nov 1, 12:00 PM UTC"), shown(WRITTEN, "Nov 1, 11:00 AM UTC"))])
 def test_built_at_and_the_feed_time_are_local(linked, tmp_path, zone, built, written):
     out = tmp_path / "pages"
     assert run_conf(*linked, out, **({} if zone is None else {"time_zone": zone})) == 0
-    for f in sorted(f for f in out.iterdir() if f.name != pages.MARKER):
+    for f in sorted(out.glob("*.html")):
         assert f"<p>Built at {built}.</p>" in f.read_text(encoding="utf-8"), f.name
     assert f" Owner feed written at {written}.</p>" in read(out)
 
@@ -1719,11 +1773,11 @@ def test_a_bad_time_zone_is_a_usage_error_and_keeps_dir(linked, tmp_path, capsys
     assert [p.name for p in out.iterdir()] == ["marker"]
 
 
-@pytest.mark.parametrize("zone,week,hours", [(ZONE, "2026-W43", "33.00"), ("", "2026-W44", "33.00")])
+@pytest.mark.parametrize("zone,week,hours", [(CENTRAL, "2026-W43", "33.00"), ("", "2026-W44", "33.00")])
 def test_delivery_week_is_local(tmp_path, monkeypatch, zone, week, hours):
     monkeypatch.setattr(pages, "_utc", lambda: BUILT)
     cfg, personas = make_cfg(tmp_path)
-    item(cfg, "1", "delivery", "ready", steps=steps(cfg, "1", {"end": "2026-10-26T03:00:00Z"}))  # Sunday in the zone
+    item(cfg, "1", "delivery", "ready", steps=steps(cfg, "1", {"end": "2026-10-26T03:00:00Z"}))  # Sunday in Central time
     item(cfg, "2", "build", "waiting", question=wait_q(), steps=steps(cfg, "2", {"end": "2026-10-31T03:00:00Z"}))
     item(cfg, "3", "delivery", "ready", steps=steps(cfg, "3", {"end": "0001-01-01T00:00:00Z"}))  # out of range there
     out = tmp_path / "pages"
@@ -1735,8 +1789,8 @@ def test_delivery_week_is_local(tmp_path, monkeypatch, zone, week, hours):
 
 
 @pytest.mark.parametrize("built,inside,outside", [
-    ("2026-11-05T18:00:00Z", "2026-10-29T18:00:01Z", "2026-10-29T17:30:00Z"),  # 1 PM EST, 7 days back is EDT
-    ("2026-03-12T17:00:00Z", "2026-03-05T17:30:00Z", "2026-03-05T17:00:00Z")])  # 1 PM EDT, 7 days back is EST
+    ("2026-11-05T18:00:00Z", "2026-10-29T18:00:01Z", "2026-10-29T17:30:00Z"),  # noon CST, 7 days back is CDT
+    ("2026-03-12T17:00:00Z", "2026-03-05T17:30:00Z", "2026-03-05T17:00:00Z")])  # noon CDT, 7 days back is CST
 def test_a_window_is_7_times_24_hours_across_dst(tmp_path, monkeypatch, built, inside, outside):
     """A window of 7 days is 168 hours of UTC, not 7 days of the local clock: 169 or 167 hours across a change."""
     monkeypatch.setattr(pages, "_utc", lambda: built)
@@ -1746,7 +1800,7 @@ def test_a_window_is_7_times_24_hours_across_dst(tmp_path, monkeypatch, built, i
     item(cfg, "out", "delivery", "ready", rounds_used=1, steps=steps(
         cfg, "out", {"start": outside, "end": outside, "usd": 2.0}))
     out = tmp_path / "pages"
-    assert run_conf(cfg, personas, out, time_zone=ZONE) == 0
+    assert run_conf(cfg, personas, out, time_zone=CENTRAL) == 0
     tiles = dict(key_figures(read(out, "results.html")))
     assert (tiles["Delivered, 7 days"], tiles["USD, 7 days"], tiles["Rework-free, 7 days"]) == ("1", "1.00", "100 %")
     assert (tiles["Delivered, 30 days"], tiles["USD, 30 days"]) == ("2", "3.00")
@@ -1822,7 +1876,7 @@ def test_good_command_rows_build(home, tmp_path, conf):
 ROWS = [ROW, {"label": "Disk use", "host": "other-host", "folder": "", "command": "df -h"}]
 EVIL_ROW = {"label": '<x>&"', "host": '<x>&"', "folder": '~/"<x>"', "command": 'echo "<x>" http://example.invalid & ls'}
 ROWS_CONF = {"commands": [*ROWS, EVIL_ROW], "wb_host": '<x>&"', "wb_command": 'echo "<x>" & wb'}
-NOTES = "<p><code>ready</code> does not show a merge.</p>\n"
+NOTES = "<p><code>merged</code>: merged, with no open live step.</p>\n"
 CARD = ('<section class="card">\n<h2>Commands</h2>\n<ul>\n'
         '<li><b class="host">example-host</b> Run the next step '
         '<code class="copy">cd ~/r &amp;&amp; python3 -m wb run-next 7</code></li>\n'
@@ -1830,7 +1884,7 @@ CARD = ('<section class="card">\n<h2>Commands</h2>\n<ul>\n'
 
 
 def after_notes(text: str) -> str:
-    """The part of the main block of index.html after the 2 notes below the Stage card."""
+    """The part of the main block of index.html after the notes of the states, below the Waits card."""
     return text.split(NOTES)[1].split("</main>")[0]
 
 
@@ -1912,3 +1966,794 @@ def test_the_docs_show_the_commands_and_the_keys():
     for need in ("**Commands.**", "`[[pages.commands]]`", "`pages.wb_host`", "`pages.wb_command`",
                  "`user-select: all`", "At the host terminal of"):
         assert need in text, need
+
+
+NOW = pages._time(BUILT)
+
+
+def parts(part: str) -> tuple[list[str], list[list[str]]]:
+    """(the SVGs, each in its chart box, the table rows) of the body of a card."""
+    svgs = re.findall(r'<div class="chart-box">\n(<svg [^>]*>\n.*?</svg>\n)</div>\n', part, re.S)
+    return svgs, [re.sub(r'<span class="badge">(.*?)</span>', r"\1", r).split("</td><td>")  # a Status badge
+                  for r in re.findall(r"<tr><td>(.*?)</td></tr>", part)]
+
+
+def card_of(cfg, graph_fn) -> tuple[list[str], list[list[str]]]:
+    """The parts of 1 graph card, built from the state home at BUILT."""
+    items, _ = pages.read_items(state.home(cfg))
+    return parts(graph_fn(items, NOW))
+
+
+def dots_of(svg: str) -> list[str]:
+    return re.findall(r"<circle [^>]*><title>(.*?)</title></circle>", svg)
+
+
+def test_lead_time_card(tmp_path):
+    """The last 20 delivered items by last step end; the line at the median hours to ready of those 20."""
+    cfg, _ = make_cfg(tmp_path)
+    ready = [100, 100] + list(range(3, 22)) + [50]  # the 2 oldest are out; 50 makes the mean 13.9
+    for n, h in enumerate(ready):  # l00 ended first
+        end = pages._time(f"2026-10-{n + 1:02d}T00:00:00Z")
+        item(cfg, f"l{n:02d}", "delivery", "ready", tier="Low" if n % 2 else "Medium", steps=steps(
+            cfg, f"l{n:02d}", {"start": (end - pages.dt.timedelta(hours=h)).isoformat()}, {"end": end.isoformat()}))
+    item(cfg, "r", "build", "running", steps=steps(cfg, "r", {"start": "2026-10-30T00:00:00Z",
+                                                                "end": "2026-10-31T00:00:00Z"}))  # not delivered
+    item(cfg, "n", "delivery", "ready")  # no step end: left out
+    st = state.load(cfg, "l21")
+    st["records"]["merge"] = {"sha": "0" * 40, "time": "2026-10-22T02:00:00Z", "by": "main"}
+    state.save(cfg, st)
+    (svg,), table = card_of(cfg, pages.lead_time)
+    assert [r[0] for r in table] == [f"l{n:02d}" for n in range(21, 1, -1)]  # 20, newest first
+    assert table[0] == ["l21", "Low", "50.00", "52.00", "0.00"]
+    assert table[1] == ["l20", "Medium", "21.00", "no data", "0.00"]
+    assert dots_of(svg)[:3] == ["l02 Hours to ready: 3.00", "l02 Owner wait: 0.00", "l03 Hours to ready: 4.00"]
+    assert len(dots_of(svg)) == 41 and "l01" not in svg and ">r<" not in svg  # oldest first; 2 s1, 1 s2 per item
+    line = re.findall(r'<line class="mark" x1="[0-9.]+" y1="([0-9.]+)"[^>]*><title>(.*?)</title>', svg)
+    assert line == [(str(round(charts.BASE - 12.5 / 52 * charts.COL_H, 2)), "median: 12.5")]  # not 13.5 of 22, not 13.9
+
+
+def test_owner_wait(tmp_path):
+    """Each answer and a merge by the owner add the time since the end of the last step that started before them."""
+    cfg, _ = make_cfg(tmp_path)
+    runs = ({"start": "2026-10-01T00:00:00Z", "end": "2026-10-01T02:00:00Z"},
+            {"start": "2026-10-01T06:00:00Z", "end": "2026-10-01T07:00:00Z"},
+            {"start": "2026-10-01T08:00:00Z", "end": "2026-10-01T09:00:00Z"})
+    answers = [{"file": "001.md", "case": 2, "time": "2026-10-01T05:00:00Z"},  # 3 hours after step 1
+               {"file": "002.md", "case": 2, "time": "2026-10-01T06:30:00Z"},  # in step 2: below 0, so 0
+               {"file": "003.md", "case": 2, "time": "2026-10-01T10:00:00Z"}]  # 1 hour after step 3
+    for id_, by, ans in (("o1", "owner", answers), ("o2", "main", [{"file": "001.md", "case": 2,
+                                                                     "time": "2026-09-30T00:00:00Z"}])):
+        item(cfg, id_, "delivery", "ready", steps=steps(cfg, id_, *runs), records={
+            "answers": ans, "merge": {"sha": "0" * 40, "time": "2026-10-01T12:00:00Z", "by": by}})
+    st = item(cfg, "o3", "delivery", "ready", steps=steps(cfg, "o3", *runs))
+    del st["records"]  # a state of before the records
+    state.save(cfg, st)
+    _, table = card_of(cfg, pages.lead_time)
+    assert sorted(table) == [["o1", "Medium", "9.00", "12.00", "7.00"],  # 3 + 0 + 1, and 3 for the merge by the owner
+                             ["o2", "Medium", "9.00", "12.00", "0.00"],  # a merge by main and an answer before step 1
+                             ["o3", "Medium", "9.00", "no data", "no data"]]
+
+
+def bars_text(svg: str) -> list[tuple]:
+    """(label, value text) of each row of a bars chart, and the titles of its bars."""
+    return svg_rows(svg), segments(svg)
+
+
+def spec_check(verdict: str | None) -> dict:
+    """The fields of a spec-check step with that verdict; None: a failed step, with no outcome."""
+    return {"stage": "spec-check", "role": "spec-checker", "status": "OK" if verdict else "FAILED",
+            "outcome": {"verdict": verdict} if verdict else None}
+
+
+def test_rounds_card(tmp_path):
+    cfg, _ = make_cfg(tmp_path)
+    for n in range(21):  # q00 ended first, and is out
+        verdicts = ("QUESTIONS", "QUESTIONS", None, "GO") if n % 3 == 0 else ("QUESTIONS", None, "GO")
+        made = steps(cfg, f"q{n:02d}", *([{}] * len(verdicts)), {"end": f"2026-10-{n + 1:02d}T00:00:00Z"})
+        item(cfg, f"q{n:02d}", "delivery", "ready", rounds_used=n % 2, tier="Low",
+             steps=[{**s, **spec_check(v)} for s, v in zip(made, verdicts)] + made[len(verdicts):])
+    st = state.load(cfg, "q20")
+    del st["rounds_used"]
+    state.save(cfg, st)
+    made = steps(cfg, "run", {}, {}, {}, {"end": "2026-10-30T00:00:00Z"})
+    item(cfg, "run", "build", "running", steps=[{**s, **spec_check("QUESTIONS")} for s in made[:3]] + made[3:])
+    (spec, rework), table = card_of(cfg, pages.rounds)
+    ids = [f"q{n:02d}" for n in range(20, 0, -1)]  # newest first; not the running item
+    assert bars_text(spec)[0] == [(i, "3" if int(i[1:]) % 3 == 0 else "2") for i in ids]  # a failed step is no round
+    assert bars_text(rework)[0] == [("q20", "no data")] + [(i, str(int(i[1:]) % 2)) for i in ids[1:]]
+    assert bars_text(rework)[1] == [f"{i}: 1" for i in ids[1:] if int(i[1:]) % 2]  # no data: no bar
+    assert table == [[i, "Low", "3", "no data" if i == "q20" else str(int(i[1:]) % 2)]
+                     for i in ids if int(i[1:]) % 3 == 0]  # 3 rounds, not 2; q00 is out of the 20
+    assert "q00" not in spec + rework and ">run<" not in spec
+    body = pages.rounds(pages.read_items(state.home(cfg))[0], NOW)  # a visible caption right above each chart
+    assert re.findall(r'<h3>(.*?)</h3>\n<div class="chart-box">', body) == ["Spec-check rounds", "Rework rounds"]
+    assert pages.rounds([], NOW) == "<p>None.</p>\n"  # no chart: no caption
+
+
+def tokens(n, read, write, out) -> dict:
+    return {"input_tokens": n, "cache_read_tokens": read, "cache_write_tokens": write, "output_tokens": out}
+
+
+def test_model_and_cache_mix(tmp_path):
+    cfg, _ = make_cfg(tmp_path)
+    week = "2026-10-30T10:00:00Z"
+    item(cfg, "m1", "build", "running", steps=role_steps(
+        cfg, "m1", ("builder", {"end": week, "adapter": "claude", "model": "claude-x", "usd": 2.0,
+                                **tokens(100, 200, 0, 50)}),  # claude input has no cache: 200 / 300
+        ("reviewer", {"end": week, "adapter": "codex", "model": "gpt-y", "usd": 1.0,
+                      **tokens(1000, 250, None, 10)}),  # codex input holds the cache: 250 / 1000
+        ("builder", {"end": "2026-08-09T12:00:00Z", "adapter": "claude", "model": "claude-x", "usd": 64.0,
+                     **tokens(9, 9, 9, 9)}),  # the 13th week back
+        ("builder", {"end": week, "adapter": "claude", "model": "claude-x", "usd": "unpriced",
+                     **tokens(None, None, None, None)}),  # null counts are 0
+        ("spec-checker", {"end": week, "usd": 0.5})))  # no model, no adapter, no tokens
+    (usd, share), table = card_of(cfg, pages.model_and_cache_mix)
+    assert table == [["spec-checker", "0", "0", "0", "0", "no data"], ["builder", "100", "200", "0", "50", "66 %"],
+                     ["reviewer", "750", "250", "0", "10", "25 %"], ["second-reviewer", "0", "0", "0", "0", "no data"],
+                     ["rework", "0", "0", "0", "0", "no data"], ["other", "0", "0", "0", "0", "no data"]]
+    assert segments(usd) == ["claude-x builder: 2.00", "gpt-y reviewer: 1.00", "no data spec-checker: 0.50"]
+    assert re.findall(r"<text [^>]*>(.*?)</text>", usd)[6:] == [
+        "claude-x", "2.00", "gpt-y", "1.00", "no data", "0.50"]  # 1 column for each model, in name order
+    assert svg_rows(share) == [(r, v) for r, *_, v in table]
+    assert segments(share) == ["builder: 66 %", "reviewer: 25 %"]  # rounded down
+    widths = re.findall(r'<rect [^>]*width="([0-9.]+)"', share)
+    assert [float(w) for w in widths] == pytest.approx([charts.BAR_W * 2 / 3, charts.BAR_W * 0.25], abs=0.01)  # 1.0
+
+
+def test_model_and_cache_mix_separators(tmp_path, monkeypatch):
+    """results.html formats model_and_cache_mix token counts with commas; 999 and 0 stay plain."""
+    cfg, personas = make_cfg(tmp_path)
+    monkeypatch.setattr(pages, "_utc", lambda: BUILT)
+    week = "2026-10-30T10:00:00Z"
+    item(cfg, "m1", "build", "running", steps=role_steps(
+        cfg, "m1",
+        ("builder", {"end": week, "adapter": "claude", "model": "claude-x", "usd": 2.0,
+                     **tokens(999, 123456789, 0, 1000)}),
+        ("reviewer", {"end": week, "adapter": "claude", "model": "claude-x", "usd": 1.0,
+                      **tokens(1234.6, 0, 0, 0)})))
+    out = tmp_path / "pages"
+    assert main(["pages", "--out", str(out)], cfg=cfg, personas=personas) == 0
+    text = read(out, "results.html")
+    assert "<tr><td>builder</td><td>999</td><td>123,456,789</td><td>0</td><td>1,000</td><td>99 %</td></tr>" in text
+    assert "<tr><td>reviewer</td><td>1,235</td><td>0</td><td>0</td><td>0</td><td>0 %</td></tr>" in text
+
+
+def state_steps(cfg, item_id, *runs) -> list[dict]:
+    """steps with fields of the state step: each run is (state fields, counters)."""
+    return [{**s, **f} for s, (f, _) in zip(steps(cfg, item_id, *(c for _, c in runs)), runs)]
+
+
+def test_step_health(tmp_path):
+    cfg, _ = make_cfg(tmp_path)
+    long = "<x>" + "y" * 247  # 250 characters
+    item(cfg, "h1", "review", "running", steps=state_steps(
+        cfg, "h1",
+        ({"stage": "build", "role": "builder", "runner": "claude", "status": "FAILED", "last_line": long,
+          "reason": "r", "outcome": None}, {"end": "2026-10-30T01:00:00Z"}),  # retried: the next step is a build
+        ({"stage": "build", "role": "builder", "runner": "claude", "status": "OK", "last_line": "BUILD: READY 1",
+          "outcome": {"verdict": "READY"}}, {"end": "2026-10-30T02:00:00Z"}),
+        ({"stage": "review", "role": "reviewer", "runner": "codex", "status": "TIMEOUT", "last_line": None,
+          "reason": "timed out", "outcome": None}, {"end": "2026-10-30T03:00:00Z"}),  # the next is a rework
+        ({"stage": "rework", "role": "rework", "runner": "codex", "status": "OK", "outcome": {"verdict": "DONE"}},
+         {"end": "2026-08-09T12:00:00Z"})))  # the 13th week back
+    item(cfg, "h2", "spec-check", "running", steps=state_steps(
+        cfg, "h2",
+        ({"stage": "spec-check", "role": "spec-checker", "runner": "claude", "status": "FAILED", "last_line": "x",
+          "outcome": None}, {"end": "2026-08-09T12:00:00Z"}),  # the 13th week back
+        ({"stage": "spec-check", "role": "spec-checker", "status": "UNAVAILABLE", "reason": "no credential",
+          "outcome": None}, {"end": "2026-10-25T00:00:00Z"})))  # no runner
+    items, _ = pages.read_items(state.home(cfg))
+    part = pages.step_health(items, NOW)
+    (svg,), table = parts(part)
+    assert re.findall(r"<text [^>]*>(.*?)</text>", svg)[:3] == list(pages.HEALTH)
+    assert segments(svg) == ["claude OK: 1", "claude retried: 1", "codex not OK: 1", "no data not OK: 1"]
+    cut = "&lt;x&gt;" + "y" * 197  # cut at 200, then escaped
+    assert table == [["h1", "3", "codex", "TIMEOUT", "timed out"],  # newest first; the reason with no last line
+                     ["h1", "1", "claude", "FAILED", cut],  # a retried step is in the table too
+                     ["h2", "2", "no data", "UNAVAILABLE", "no credential"]]
+    assert f"<td>{cut}</td></tr>" in part
+
+
+def test_step_health_shows_at_most_20(tmp_path):
+    cfg, _ = make_cfg(tmp_path)
+    item(cfg, "f", "build", "running", steps=state_steps(cfg, "f", *(
+        ({"stage": "build", "role": "builder", "runner": "claude", "status": "FAILED", "last_line": f"l{n}",
+          "outcome": None}, {"end": f"2026-10-{n + 1:02d}T00:00:00Z"}) for n in range(21))))
+    (svg,), table = card_of(cfg, pages.step_health)
+    assert [r[1] for r in table] == [str(n) for n in range(21, 1, -1)]  # newest first, at most 20
+    assert segments(svg) == ["claude not OK: 1", "claude retried: 20"]  # the last has no next step
+
+
+def gate(time: str, critical: int, high: int, medium: int, low: int, second=None) -> dict:
+    """A gate record of `wb record gate`."""
+    return {"head": "0" * 40, "time": time, "host": {"passed": 1, "failed": 0}, "review": {
+        "findings": critical + high + medium + low, "critical": critical, "high": high, "medium": medium, "low": low},
+        "reviewer": "CLOSE", "mutants": "9 of 9", "second": second}
+
+
+def test_findings_by_severity(tmp_path):
+    cfg, _ = make_cfg(tmp_path)
+    st = item(cfg, "none", "build", "running")
+    del st["records"]  # a state of before the records
+    state.save(cfg, st)
+    _, table = card_of(cfg, pages.findings_by_severity)
+    assert table == [[w, "0", "0", "0", "0", "0"] for w in WEEKS]  # the 12 weeks with 0, no error
+    item(cfg, "g1", "delivery", "ready", records={"gates": [
+        gate("2026-10-26T10:00:00Z", 1, 2, 3, 4),
+        gate("2026-10-30T10:00:00Z", 10, 20, 30, 40, second={**gate("", 5, 5, 5, 5)["review"], "seconds": 60.0}),
+        gate("2026-08-09T12:00:00Z", 7, 7, 7, 7)]})  # the 13th week back
+    item(cfg, "g2", "delivery", "ready", records={"gates": [gate("2026-10-15T10:00:00Z", 0, 0, 1, 0),
+                                                            {"time": "2026-10-16T10:00:00Z", "review": None}]})
+    (svg,), table = card_of(cfg, pages.findings_by_severity)
+    assert table == [[w, "0", "0", "0", "0", "0"] for w in WEEKS[:9]] + [
+        ["2026-W42", "2", "0", "0", "1", "0"],  # a gate with no review counts as a gate and adds 0
+        ["2026-W43", "0", "0", "0", "0", "0"],
+        ["2026-W44", "2", "11", "22", "33", "44"]]  # 2 gates of 1 item add up; the second review adds nothing
+    assert re.findall(r"<text [^>]*>(.*?)</text>", svg)[:4] == list(pages.SEVERITIES)
+    assert segments(svg) == ["2026-W42 Medium: 1", "2026-W44 Critical: 11", "2026-W44 High: 22",
+                             "2026-W44 Medium: 33", "2026-W44 Low: 44"]
+
+
+def card_parts(text: str, heading: str) -> tuple[list[str], list[list[str]]]:
+    """parts of the card with that heading on a page: the graph helper allows only 1 SVG and a table."""
+    return parts(text.split(f'<section class="card">\n<h2>{heading}</h2>\n')[1].split("</section>")[0])
+
+
+def test_results_with_no_records(tmp_path, monkeypatch):
+    """States with no records field and steps with no counters.json give no data or None, never an error."""
+    monkeypatch.setattr(pages, "_utc", lambda: BUILT)
+    cfg, personas = make_cfg(tmp_path)
+    for id_, made in (("d", steps(cfg, "d", {"end": "2026-10-29T00:00:00Z"},  # no start, usd, runner or status
+                                  {"end": "2026-10-30T00:00:00Z"})),
+                      ("e", [{"n": 1, "run_folder": str(tmp_path / "gone")}])):  # no counters.json
+        st = item(cfg, id_, "delivery", "ready", steps=made)
+        del st["records"]
+        state.save(cfg, st)
+    out = tmp_path / "pages"
+    assert run(cfg, personas, out, key="") == 0
+    text = read(out, "results.html")
+    assert "<script" not in text and text.count("href=") == 3  # the State, Results and Tokens links
+    assert card_parts(text, "Lead time")[1] == [["d", "Medium", "no data", "no data", "no data"]]
+    svgs, table = card_parts(text, "Rounds")
+    assert len(svgs) == 2 and table == [] and "<p>None.</p>" in text.split("<h2>Rounds</h2>")[1].split("</section>")[0]
+    svgs, table = card_parts(text, "Model and cache mix")
+    assert len(svgs) == 1 and table == [[r, "0", "0", "0", "0", "no data"] for r in pages.ROLES]  # no USD: no stack
+    (svg,), table = card_parts(text, "Step health")
+    assert table == [["d", n, "no data", "no data", "no data"] for n in ("2", "1")]
+    assert segments(svg) == ["no data not OK: 2"]  # with no stage known, a step is not a retry
+    assert card_parts(text, "Findings by severity")[1] == [[w, "0", "0", "0", "0", "0"] for w in WEEKS]
+    st = state.load(cfg, "d")  # load sets an empty records
+    assert st["records"] == {}
+    state.save(cfg, st)
+    assert run(cfg, personas, out, key="") == 0
+    assert card_parts(read(out, "results.html"), "Lead time")[1] == [["d", "Medium", "no data", "no data", "0.00"]]
+
+
+# waits.html, the waits of pester-state.json with a Snooze and an Ack button each
+
+
+PESTER = {"offset": 0, "last": None, "waits": {
+    "8|bbbb": {"item": "8", "kind": "ready", "key": "bbbb", "case": None, "start": "2026-11-01T11:00:00+00:00"},
+    "7|aaaa": {"item": "7", "kind": "wait", "key": "aaaa", "case": 2, "start": "2026-11-01T10:00:00+00:00"},
+    "x|<k>": {"item": "<b>x\"", "kind": "wait", "key": "<k>\"", "case": "<i>", "start": "<t>"}}}
+
+
+def test_waits_page_only_with_the_answer_url(home, tmp_path):
+    (state.home(home[0]) / pages.PESTER).write_text(json.dumps(PESTER), encoding="utf-8")
+    out = tmp_path / "pages"
+    assert run(*home, out) == 0
+    assert not (out / "waits.html").exists()
+    assert run_url(*home, out) == 0
+    assert "waits.html" in read(out, pages.MARKER).split("\n")
+    text = read(out, "waits.html")
+    assert text.index("<h3>#7: case 2</h3>") < text.index("<h3>#8: In Review</h3>")  # oldest first
+    assert [[a for _, a in f] for f in forms(text)][:2] == [  # {}: the label
+        [{"method": "post", "action": URL}, {"type": "hidden", "name": "id", "value": "7"},
+         {"type": "hidden", "name": "qhash", "value": "aaaa"}, {},
+         {"type": "password", "name": "key", "required": None, "autocomplete": "current-password"},
+         {"type": "submit", "name": "option", "value": "S"}, {"type": "submit", "name": "option", "value": "K"}],
+        [{"method": "post", "action": URL}, {"type": "hidden", "name": "id", "value": "8"},
+         {"type": "hidden", "name": "qhash", "value": "bbbb"}, {},
+         {"type": "password", "name": "key", "required": None, "autocomplete": "current-password"},
+         {"type": "submit", "name": "option", "value": "S"}, {"type": "submit", "name": "option", "value": "K"}]]
+    assert ">Snooze 1 h</button>" in text and ">Ack</button>" in text
+    actions = [v for _, attrs in all_tags(out)["waits.html"] for k, v in attrs if k in ("action", "formaction")]
+    assert actions == [URL] * 3
+
+
+def test_waits_page_escapes_the_state(home, tmp_path):
+    (state.home(home[0]) / pages.PESTER).write_text(json.dumps(PESTER), encoding="utf-8")
+    out = tmp_path / "pages"
+    assert run_url(*home, out) == 0
+    text = read(out, "waits.html")
+    assert "<h3>#&lt;b&gt;x&quot;: case &lt;i&gt;</h3>" in text and "Waits since &lt;t&gt;." in text
+    assert 'value="&lt;k&gt;&quot;"' in text and "<b>" not in text and "<i>" not in text
+
+
+@pytest.mark.parametrize("ps", [None, "not json", {"waits": []}, {"waits": {}}])
+def test_waits_page_with_no_wait(home, tmp_path, ps):
+    if ps is not None:
+        (state.home(home[0]) / pages.PESTER).write_text(ps if isinstance(ps, str) else json.dumps(ps),
+                                                         encoding="utf-8")
+    out = tmp_path / "pages"
+    assert run_url(*home, out) == 0
+    text = read(out, "waits.html")
+    assert "<p>No item waits.</p>" in text and "<form" not in text
+
+
+def test_waits_page_shows_the_pile_up_first(home, tmp_path):
+    pile = {**PESTER, "pileup": {"since": "2026-11-01T11:30:00+00:00", "last": None, "refs": ["7|aaaa", "8|bbbb",
+                                                                                               "x|<k>"]}}
+    (state.home(home[0]) / pages.PESTER).write_text(json.dumps(pile), encoding="utf-8")
+    out = tmp_path / "pages"
+    assert run_url(*home, out) == 0
+    text = read(out, "waits.html")
+    assert text.index("<h2>Pile-up</h2>\n<p>3 waiting, since <time") < text.index("<h3>")
+
+
+# --- the card Builder trial on the results page ---
+
+CR = "CODE-REVIEW: {} findings ({} critical, {} high, {} medium, {} low)"
+
+
+def trial_item(cfg, item_id, stage, status, *steps_, size="Small", tier="Low", **fields):
+    """A state whose steps are (role, runner, verdict, reply, usd); each gets a run folder with reply.txt and a
+    counters.json that ends 1 hour after the one before."""
+    st = item(cfg, item_id, stage, status, size=size, tier=tier, **fields)
+    for n, (role, runner, verdict, text, usd) in enumerate(steps_, 1):
+        run_folder = state.item_dir(cfg, item_id) / "runs" / f"{n:03d}-{role}"
+        run_folder.mkdir(parents=True)
+        (run_folder / "reply.txt").write_text(text, encoding="utf-8")
+        (run_folder / "counters.json").write_text(json.dumps({"end": f"2026-10-30T{n:02d}:00:00Z", "usd": usd}),
+                                                  encoding="utf-8")
+        st["steps"].append({"n": n, "stage": "x", "role": role, "runner": runner, "run_folder": str(run_folder),
+                            "usd": usd, "last_line": text.splitlines()[-1] if text else None,
+                            "outcome": {"verdict": verdict} if verdict else None})
+    state.save(cfg, st)
+    return st
+
+
+def build_step(runner="fake-small", usd=1.0):
+    return ("builder", runner, "READY", "BUILD: READY x", usd)
+
+
+def review(verdict="CLOSE", text="", mutants=None):
+    return ("reviewer", "fake-reviewer", verdict, text + (f"\nMUTANTS: {mutants} killed" if mutants else "")
+            + ("\nREVIEW: CLOSE" if verdict == "CLOSE" else "\nREVIEW: REWORK - 1 blocking"), 0.5)
+
+
+def second(*counts):
+    return ("second-reviewer", "fake-second-reviewer", "CODE-REVIEW", CR.format(sum(counts), *counts), 0.25)
+
+
+@pytest.fixture
+def trial_home(tmp_path, monkeypatch):
+    """5 trial items and 2 baseline items, with 3 items that are not in the baseline."""
+    monkeypatch.setattr(pages, "_utc", lambda: BUILT)
+    cfg, personas = make_cfg(tmp_path)
+    cfg["runners"]["fake-small"] = dict(cfg["runners"]["fake-builder"])
+    personas["roles"]["builder"].update(small_runner="fake-small", small_runner_items=10)
+    gate = {"gates": [{"mutants": {"killed": 9, "total": 10}}, {"mutants": {"killed": 1, "total": 10}}]}
+    # t1: a retried build that runs now: Items only
+    st = trial_item(cfg, "t1", "build", "running", ("builder", "fake-small", None, "", 0.5), usd=10.0)
+    st["open_step"] = {"n": 2, "stage": "build", "role": "builder", "runner": "fake-small", "run_folder": "x"}
+    state.save(cfg, st)
+    # t2: waits after a REWORK review: First pass and Mutants, not the means
+    trial_item(cfg, "t2", "rework", "waiting", build_step(), review("REWORK", mutants="3/4"), usd=7.0, rounds_used=1,
+               question={"case": 2, "text": "q", "run_folder": None})
+    trial_item(cfg, "t3", "delivery", "ready", build_step(), review(mutants="0/9"), usd=2.0, records=gate)
+    trial_item(cfg, "t4", "delivery", "ready", build_step(usd=1.5),
+               review(text="[Medium] wb/x.py:1 - a rare path (not blocking)", mutants="4/5"), usd=3.0)
+    trial_item(cfg, "t5", "delivery", "ready", build_step(usd=2.0), review(), second(0, 0, 1, 0), usd=4.0,
+               rounds_used=1, tier="Medium")
+    # the baseline: delivered Small items of tier Low or Medium with no step on fake-small
+    trial_item(cfg, "b1", "delivery", "ready", build_step("fake-builder", 2.0), review(), usd=4.0,
+               records={"gates": [{"mutants": {"killed": 5, "total": 5}}]})
+    trial_item(cfg, "b2", "delivery", "ready", build_step("fake-builder", 3.0), review(mutants="1/2"),
+               second(0, 0, 0, 2), usd=6.0, rounds_used=2, tier="Medium")
+    trial_item(cfg, "b3", "delivery", "ready", build_step("fake-builder", 50.0), review("REWORK"), usd=100.0,
+               tier="High")
+    trial_item(cfg, "b4", "delivery", "ready", build_step("fake-builder", 50.0), review("REWORK"), usd=100.0,
+               size="Medium")
+    trial_item(cfg, "b5", "review", "running", build_step("fake-builder", 50.0), review("REWORK"), usd=100.0)
+    return cfg, personas
+
+
+def trial_card(cfg, personas, tmp_path) -> tuple[str, list[list[str]]]:
+    """(the line above the table, the rows) of the last card of results.html, which must be Builder trial."""
+    out = tmp_path / "pages"
+    assert main(["pages", "--out", str(out)], cfg=cfg, personas=personas) == 0
+    text = read(out, "results.html")
+    body = re.findall(r'<section class="card">\n<h2>Builder trial</h2>\n(.*?)</section>\n', text, re.S)
+    assert len(body) == 1 and text.endswith(f"<h2>Builder trial</h2>\n{body[0]}</section>\n</main>\n</body>\n</html>\n")
+    line = re.match(r"<p>(.*?)</p>\n", body[0]).group(1)
+    return line, [r.split("</td><td>") for r in re.findall(r"<tr><td>(.*?)</td></tr>", body[0])]
+
+
+TRIAL_HEAD = ["", "Items", "First pass", "Mean rework rounds", "Mutants killed", "Mean USD per item",
+              "Mean builder USD"]
+
+
+def test_builder_trial_rows(trial_home, tmp_path):
+    line, rows = trial_card(*trial_home, tmp_path)
+    assert line == "Open: 5 of 10"
+    text = read(tmp_path / "pages", "results.html").split("<h2>Builder trial</h2>")[1]
+    assert "<tr>" + "".join(f"<th>{h}</th>" for h in TRIAL_HEAD) + "</tr>" in text
+    assert rows == [["Trial", "5", "1 of 4, 25 %", "0.33", "16 of 19, 84 %", "3.00", "1.50"],
+                    ["Baseline", "2", "2 of 2, 100 %", "1.00", "6 of 7, 85 %", "5.00", "2.50"]]
+
+
+def test_builder_trial_open_with_no_cap(trial_home, tmp_path):
+    cfg, personas = trial_home
+    del personas["roles"]["builder"]["small_runner_items"]
+    put_rounds = state.load(cfg, "t5")
+    put_rounds["rounds_used"] = 2  # the stop rule applies only with a cap
+    state.save(cfg, put_rounds)
+    assert trial_card(cfg, personas, tmp_path)[0] == "Open: 5 items, no cap"
+
+
+def test_builder_trial_full(trial_home, tmp_path):
+    cfg, personas = trial_home
+    personas["roles"]["builder"]["small_runner_items"] = 5
+    assert trial_card(cfg, personas, tmp_path)[0] == "Full"
+    personas["roles"]["builder"]["small_runner_items"] = 6
+    assert trial_card(cfg, personas, tmp_path)[0] == "Open: 5 of 6"
+
+
+@pytest.mark.parametrize("cap", [5, 10])
+def test_builder_trial_stopped_names_its_rule(trial_home, tmp_path, cap):
+    cfg, personas = trial_home
+    personas["roles"]["builder"]["small_runner_items"] = cap  # full and stopped: Stopped
+    st = state.load(cfg, "t5")
+    st["rounds_used"] = 2
+    state.save(cfg, st)
+    assert trial_card(cfg, personas, tmp_path)[0] == "Stopped: item t5 used all its rework rounds"
+    st["rounds_used"], st["limits"]["rounds"] = 3, 5
+    state.save(cfg, st)
+    assert trial_card(cfg, personas, tmp_path)[0] == "Stopped: 4 or more rework rounds over the trial items"
+
+
+def test_builder_trial_empty_rows_show_no_data(tmp_path, monkeypatch):
+    monkeypatch.setattr(pages, "_utc", lambda: BUILT)
+    cfg, personas = make_cfg(tmp_path)
+    cfg["runners"]["fake-small"] = dict(cfg["runners"]["fake-builder"])
+    personas["roles"]["builder"].update(small_runner="fake-small", small_runner_items=10)
+    item(cfg, "1", "build", "running")
+    assert trial_card(cfg, personas, tmp_path) == ("Open: 0 of 10", [
+        [name, "0", "no data", "no data", "no data", "no data", "no data"] for name in ("Trial", "Baseline")])
+
+
+def test_builder_trial_no_trial(trial_home, tmp_path):
+    cfg, personas = trial_home
+    del personas["roles"]["builder"]["small_runner_items"], personas["roles"]["builder"]["small_runner"]
+    assert trial_card(cfg, personas, tmp_path) == ("No trial.", [])
+    pages.build(cfg, str(tmp_path / "other"))  # with no role map: no trial
+    assert "<h2>Builder trial</h2>\n<p>No trial.</p>\n</section>" in read(tmp_path / "other", "results.html")
+
+
+def test_builder_trial_baseline_is_the_20_latest_items(tmp_path, monkeypatch):
+    monkeypatch.setattr(pages, "_utc", lambda: BUILT)
+    cfg, personas = make_cfg(tmp_path)
+    cfg["runners"]["fake-small"] = dict(cfg["runners"]["fake-builder"])
+    personas["roles"]["builder"]["small_runner"] = "fake-small"
+    for k in range(21):
+        trial_item(cfg, f"b{k:02d}", "delivery", "ready", build_step("fake-builder"), usd=100.0 if k == 0 else 1.0)
+    (state.item_dir(cfg, "b00") / "runs" / "001-builder" / "counters.json").write_text(
+        json.dumps({"end": "2026-10-01T00:00:00Z"}), encoding="utf-8")  # the oldest: not in the baseline
+    assert trial_card(cfg, personas, tmp_path)[1][1] == ["Baseline", "20", "no data", "0.00", "no data", "1.00",
+                                                         "1.00"]
+
+
+def test_third_review_card_escaped(tmp_path, monkeypatch):
+    """the card "Third review" of the results page: 1 row for each run and a sum row,
+    escaped."""
+    monkeypatch.setattr(pages, "_utc", lambda: BUILT)
+    cfg, personas = make_cfg(tmp_path)
+    item(cfg, "4", "delivery", "ready", usd=40.0)
+    folder = state.item_dir(cfg, "4") / "third"
+    line = "CODE-REVIEW: 1 findings (0 critical, 1 high, 0 medium, 0 low)"
+    for sha7, r in (("aaaaaaa", {"status": "done", "last_line": line, "seconds": 30.0, "usd": 0.5}),
+                    ("bbbbbbb", {"status": "not run", "reason": "TIMEOUT: <script>x</script>", "seconds": 900.0,
+                                 "usd": 0.25}),
+                    ("ccccccc", {"status": "not run", "reason": "unpriced", "seconds": 5.0, "usd": "unpriced"})):
+        state.write_json(folder / sha7 / "status.json", {**r, "head": sha7 + "0" * 33, "start": f"2026-11-0{len(r)}"})
+    out = tmp_path / "pages"
+    assert run(cfg, personas, out) == 0
+    text = read(out, "results.html")
+    card = text.split("<h2>Third review</h2>", 1)[1].split("</section>", 1)[0]
+    assert "<script>" not in card and "&lt;script&gt;x&lt;/script&gt;" in card
+    assert "<td>aaaaaaa</td>" in card and "<td>done</td>" in card and f"<td>{line}</td>" in card
+    assert "<td>0.5000</td>" in card and "<td>unpriced</td>" in card
+    assert "<td>Sum</td>" in card and "<td>3 runs</td>" in card and "<td>935.0</td>" in card
+    assert "<td>0.7500</td>" in card
+    assert state.load(cfg, "4")["usd"] == 40.0  # never in the dollars of the item
+
+
+def test_third_review_card_with_no_run(tmp_path, monkeypatch):
+    monkeypatch.setattr(pages, "_utc", lambda: BUILT)
+    cfg, personas = make_cfg(tmp_path)
+    item(cfg, "4", "delivery", "ready")
+    (state.item_dir(cfg, "4") / "third" / "aaaaaaa").mkdir(parents=True)  # a child with no status.json yet
+    out = tmp_path / "pages"
+    assert run(cfg, personas, out) == 0
+    assert "Third review" not in read(out, "results.html")
+
+
+def test_third_review_card_running_row(tmp_path, monkeypatch):
+    monkeypatch.setattr(pages, "_utc", lambda: BUILT)
+    cfg, personas = make_cfg(tmp_path)
+    item(cfg, "4", "delivery", "ready")
+    state.write_json(state.item_dir(cfg, "4") / "third" / "aaaaaaa" / "status.json",
+                     {"status": "running", "pid": os.getpid(), "token": start_token(os.getpid()), "start": "1",
+                      "head": "a" * 40})
+    out = tmp_path / "pages"
+    assert run(cfg, personas, out) == 0
+    card = read(out, "results.html").split("<h2>Third review</h2>", 1)[1].split("</section>", 1)[0]
+    assert "<td>running</td><td></td>" in card and "None" not in card
+
+
+def test_a_by_hand_item_is_ready_with_its_note_and_in_no_wait_card(owner, tmp_path):
+    """a closed item is in no wait card, with its escaped note; its tile is its derived state
+   : merged, next to the 5 ready items with no gate."""
+    cfg, personas = owner
+    item(cfg, "h1", "delivery", "ready", remote=GITHUB,
+         records={"by_hand": {"note": EVIL, "time": BUILT}, "merge": {"sha": "a" * 40, "by": "main"}})
+    out = tmp_path / "pages"
+    assert run(cfg, personas, out) == 0
+    text = read(out)
+    assert "<li>h1: No recorded PR. Closed by hand: &lt;script&gt;&quot;x</li>" in text
+    assert "h1" not in owner_part(text, "Needs your input") and "h1" not in owner_part(text, "Queued")
+    assert "Needs merge: 5." in text and tile("merged", '<a class="count" href="status-merged.html">1</a>') in text
+    assert tile("gate pending", '<a class="count" href="status-gate-pending.html">5</a>') in text
+    now, merges, later, _ = pages.lists([state.load(cfg, "h1")], pages.feed(state.home(cfg)))
+    assert (now, later) == ([], []) and [it["id"] for it in merges] == ["h1"]
+
+# the derived state on the state page
+
+
+def test_phase_tiles_and_breakout_pages_use_the_derived_state(home, tmp_path, monkeypatch):
+    from wb import phase, run as wb_run
+
+    cfg, personas = home
+    out = tmp_path / "pages"
+    assert run(cfg, personas, out) == 0
+    names = sorted(f.name for f in out.glob("status-*.html"))
+    assert names == ["status-gate-pending.html", "status-ready-to-build.html", "status-waiting.html"]
+    assert all(re.fullmatch(r"status-[a-z-]+\.html", n) for n in names)  # a safe file name: no space
+    assert tile("running", '<span class="count">0</span>') in read(out)  # no live pid: not running
+    monkeypatch.setattr(wb_run, "holder", lambda path: 4242 if path.parent.name == "3" else None)
+    assert run(cfg, personas, out) == 0
+    assert tile("running", '<a class="count" href="status-running.html">1</a>') in read(out)
+    assert rows(read(out, "status-running.html")) == [
+        f"<tr><td>3</td>{badge('build')}{badge('running')}<td>1 / 2</td><td>2.50 / 100</td><td>0.50 / 4</td></tr>"]
+    assert tile("ready to build", '<a class="count" href="status-ready-to-build.html">1</a>') in read(out)
+    assert [n for n in phase.STATES if f"<li><span>{n}</span> " in read(out)] == list(phase.STATES)
+
+
+def test_phase_the_waits_card_lists_the_details(home, tmp_path):
+    cfg, personas = home
+    st = state.load(cfg, "3")
+    st["question"] = None
+    st["spec"]["path"] = str(tmp_path / "spec-3.md")
+    (tmp_path / "spec-3.md").write_text("**Build after:** #4 and #99.\n", encoding="utf-8")
+    state.save(cfg, st)
+    out = tmp_path / "pages"
+    assert run(cfg, personas, out) == 0
+    part = owner_part(read(out), "Waits")
+    owner_name = cfg["owner"]["name"]
+    assert part.startswith("<table>\n<tr><th>Item</th><th>Status</th><th>Waits for</th><th>Who</th>"
+                           "<th>Blocked by</th><th>Since</th><th>Next</th></tr>\n")
+    assert rows(part) == [
+        f"<tr><td>10</td>{badge('ready to build')}<td>stage build: the next step can start</td><td>main session</td>"
+        "<td>none</td><td>no data</td><td>python -m wb run-next 10</td></tr>",
+        f"<tr><td>2</td>{badge('waiting')}<td>case 2: Which colour?</td><td>{owner_name}</td><td>none</td>"
+        "<td>no data</td><td>python -m wb answer 2 --file &lt;file&gt;</td></tr>",
+        f"<tr><td>3</td>{badge('build blocked')}<td>Build after: #4 not merged</td><td>#4</td>"
+        "<td>#4 (gate pending), #99 (unknown)</td><td>no data</td><td>none</td></tr>",
+        f"<tr><td>4</td>{badge('gate pending')}<td>ready: no gate is recorded</td><td>main session</td><td>none</td>"
+        "<td>no data</td><td>none</td></tr>"]
+
+
+def test_phase_the_waits_card_shows_since_as_a_local_time(home, tmp_path):
+    cfg, personas = home
+    st = state.load(cfg, "4")
+    st["records"]["merge"] = {"sha": "0" * 40, "time": "2026-11-01T10:00:00Z", "by": "main"}
+    st["records"]["live"] = [{"text": "deploy <x>", "time": "2026-11-01T10:05:00Z", "done": None}]
+    state.save(cfg, st)
+    out = tmp_path / "pages"
+    assert run(cfg, personas, out) == 0
+    [r] = [r for r in rows(owner_part(read(out), "Waits")) if r.startswith("<tr><td>4</td>")]
+    assert r == (f"<tr><td>4</td>{badge('deploy blocked')}<td>live step open: deploy &lt;x&gt;</td>"
+                 '<td>main session</td><td>none</td><td><time datetime="2026-11-01T10:00:00Z">Nov 1, 10:00 AM UTC</time>'
+                 "</td><td>python -m wb record 4 live --done=&#x27;deploy &lt;x&gt;&#x27;</td></tr>")
+
+
+def test_phase_1_note_line_for_each_state(home, tmp_path):
+    from wb import phase
+
+    out = tmp_path / "pages"
+    assert run(*home, out) == 0
+    text = read(out)
+    notes = re.findall(r"<p><code>([a-z ]+)</code>: [^<]+\.</p>\n", text.split("<h2>Waits</h2>")[1])
+    assert notes == list(phase.STATES)
+    assert "does not show a live process" not in text and "does not show a merge" not in text
+
+
+def test_phase_the_waits_card_uses_pages_wb_command(home, tmp_path):
+    out = tmp_path / "pages"
+    assert run_conf(*home, out, wb_command="wb") == 0
+    part = owner_part(read(out), "Waits")
+    assert "<td>wb run-next 10</td>" in part and "python -m wb" not in part
+
+
+# Rework round 2: an item closed by hand (wb record by-hand) is closed as a merged item
+
+BY_HAND = {"note": "done at the host", "time": BUILT}
+
+
+def test_phase_a_by_hand_item_is_merged_in_the_status_column_and_the_tiles(home, tmp_path):
+    cfg, personas = home
+    st = state.load(cfg, "4")
+    st["records"]["by_hand"] = BY_HAND
+    state.save(cfg, st)
+    out = tmp_path / "pages"
+    assert run(cfg, personas, out) == 0
+    text = read(out)
+    assert tile("merged", '<a class="count" href="status-merged.html">1</a>') in text
+    assert tile("gate pending", '<span class="count">0</span>') in text
+    assert rows(read(out, "status-merged.html")) == [
+        f"<tr><td>4</td>{badge('delivery')}{badge('merged')}<td>2 / 2</td><td>40.00 / 100</td><td>2.00 / 4</td></tr>"]
+    assert not (out / "status-gate-pending.html").exists()
+
+
+def test_phase_a_by_hand_item_is_in_no_waits_row_and_frees_its_build_after(home, tmp_path):
+    cfg, personas = home
+    st = state.load(cfg, "4")
+    st["records"]["by_hand"] = BY_HAND
+    state.save(cfg, st)
+    st = state.load(cfg, "3")
+    st["spec"]["path"] = str(tmp_path / "spec-3.md")
+    (tmp_path / "spec-3.md").write_text("**Build after:** #4.\n", encoding="utf-8")
+    state.save(cfg, st)
+    out = tmp_path / "pages"
+    assert run(cfg, personas, out) == 0
+    waits_rows = rows(owner_part(read(out), "Waits"))
+    assert not [r for r in waits_rows if r.startswith("<tr><td>4</td>")]
+    [r] = [r for r in waits_rows if r.startswith("<tr><td>3</td>")]
+    assert r.startswith(f"<tr><td>3</td>{badge('ready to build')}") and "<td>#4 (merged)</td>" in r
+
+
+# --- the card Builders on the results page ---
+
+def builders_card(cfg, personas, tmp_path) -> list[list[str]]:
+    """The rows of the card Builders, which comes right before Builder trial."""
+    out = tmp_path / "pages"
+    assert main(["pages", "--out", str(out)], cfg=cfg, personas=personas) == 0
+    text = read(out, "results.html")
+    body = re.findall(r'<section class="card">\n<h2>Builders</h2>\n(.*?)</section>\n<section class="card">\n'
+                      r"<h2>Builder trial</h2>", text, re.S)
+    assert len(body) == 1
+    head = re.findall(r"<th>(.*?)</th>", body[0])
+    assert head == ["Runner", "First builds", "READY builds", "Fallbacks", "First pass"]
+    return [r.split("</td><td>") for r in re.findall(r"<tr><td>(.*?)</td></tr>", body[0])]
+
+
+def fell_back(cfg, item_id, n, reason):
+    st = state.load(cfg, item_id)
+    st["steps"][n - 1]["fallback"] = reason
+    state.save(cfg, st)
+
+
+def test_builders_1_row_for_each_runner(tmp_path, monkeypatch):
+    monkeypatch.setattr(pages, "_utc", lambda: BUILT)
+    cfg, personas = make_cfg(tmp_path)
+    neon = "neon-build"
+    # n1: built on Neon, first pass; n2: Neon fell back, Opus built it, a REWORK review
+    trial_item(cfg, "n1", "delivery", "ready", build_step(neon), review())
+    trial_item(cfg, "n2", "delivery", "ready", ("builder", neon, None, "", 0.5), build_step("fake-builder"),
+               review("REWORK"))
+    fell_back(cfg, "n2", 1, "FAILED: quota stop")
+    # n3: a not READY Neon build, then Opus, first pass; o1: Opus only, not reviewed yet
+    trial_item(cfg, "n3", "delivery", "ready", build_step(neon), build_step("fake-builder"), review())
+    fell_back(cfg, "n3", 1, "not READY: no SELF-CHECK line with k + s = n")
+    trial_item(cfg, "o1", "build", "running", build_step("fake-builder"))
+    assert builders_card(cfg, personas, tmp_path) == [
+        ["fake-builder", "1", "3", "0", "1 of 2, 50 %"],
+        [neon, "3", "1", "2", "1 of 1, 100 %"]]
+
+
+def test_builders_with_no_build_says_none(tmp_path, monkeypatch):
+    monkeypatch.setattr(pages, "_utc", lambda: BUILT)
+    cfg, personas = make_cfg(tmp_path)
+    trial_item(cfg, "s1", "spec-check", "running")
+    out = tmp_path / "pages"
+    assert main(["pages", "--out", str(out)], cfg=cfg, personas=personas) == 0
+    assert '<h2>Builders</h2>\n<p>None.</p>\n</section>' in read(out, "results.html")
+
+
+def test_builders_escapes_the_runner_name(tmp_path, monkeypatch):
+    monkeypatch.setattr(pages, "_utc", lambda: BUILT)
+    cfg, personas = make_cfg(tmp_path)
+    trial_item(cfg, "e1", "build", "running", ("builder", EVIL, None, "", 0.5), build_step("fake-builder"))
+    fell_back(cfg, "e1", 1, EVIL)
+    out = tmp_path / "pages"
+    assert main(["pages", "--out", str(out)], cfg=cfg, personas=personas) == 0
+    text = read(out, "results.html")
+    assert EVIL not in text and "<tr><td>&lt;script&gt;&quot;x</td><td>1</td><td>0</td><td>1</td>" in text
+
+
+# --- the card Low builder trial on the results page ---
+
+CODEX = "codex-build"
+
+
+@pytest.fixture
+def low_home(tmp_path, monkeypatch):
+    """3 Codex trial items (1 a fallback), 2 baseline items, and 2 items in neither."""
+    monkeypatch.setattr(pages, "_utc", lambda: BUILT)
+    cfg, personas = make_cfg(tmp_path)
+    cfg["runners"][CODEX] = {"adapter": "codex", "model": "m"}
+    personas["roles"]["builder"].update(low_runner=CODEX, low_runner_items=10)
+    # c1: Codex READY, first pass; c2: Codex fell back, Opus built it, CLOSE: no first pass; c3: a REWORK review
+    trial_item(cfg, "c1", "delivery", "ready", build_step(CODEX, 1.0), review(mutants="4/5"), usd=2.0)
+    trial_item(cfg, "c2", "delivery", "ready", ("builder", CODEX, None, "", 1.0), build_step("fake-builder", 3.0),
+               review(), usd=6.0, rounds_used=1)
+    fell_back(cfg, "c2", 1, "FAILED: exit 1")
+    trial_item(cfg, "c3", "rework", "waiting", build_step(CODEX), review("REWORK"), usd=9.0, rounds_used=1)
+    # the baseline: delivered Low items with no build on codex-build, a #714 trial item too
+    trial_item(cfg, "b1", "delivery", "ready", build_step("fake-builder", 2.0), review(), usd=4.0)
+    trial_item(cfg, "b2", "delivery", "ready", build_step("fake-small", 4.0), review("REWORK"), usd=8.0,
+               rounds_used=1, size="Medium")
+    # neither: a Medium item, and a Low item first built on the role map with a later build on codex-build
+    trial_item(cfg, "m1", "delivery", "ready", build_step("fake-builder"), review(), usd=50.0, tier="Medium")
+    trial_item(cfg, "o1", "delivery", "ready", build_step("fake-builder"), build_step(CODEX), review(), usd=50.0)
+    return cfg, personas
+
+
+def low_card(cfg, personas, tmp_path) -> tuple[str, list[list[str]], str]:
+    """(the line above the table, the rows, the text after the table) of the card Low builder trial, which comes
+    right after Builders and right before Builder trial."""
+    out = tmp_path / "pages"
+    assert main(["pages", "--out", str(out)], cfg=cfg, personas=personas) == 0
+    text = read(out, "results.html")
+    body = re.findall(r'</section>\n<section class="card">\n<h2>Low builder trial</h2>\n(.*?)</section>\n'
+                      r'<section class="card">\n<h2>Builder trial</h2>', text, re.S)
+    assert len(body) == 1 and text.count("<h2>Low builder trial</h2>") == 1
+    assert text.index("<h2>Builders</h2>") < text.index("<h2>Low builder trial</h2>")
+    line = re.match(r"<p>(.*?)</p>\n", body[0]).group(1)
+    after = body[0].split("</table>\n")[-1] if "</table>" in body[0] else ""
+    return line, [r.split("</td><td>") for r in re.findall(r"<tr><td>(.*?)</td></tr>", body[0])], after
+
+
+def test_low_trial_card_rows_and_fallbacks(low_home, tmp_path):
+    line, rows, after = low_card(*low_home, tmp_path)
+    assert line == "Open: 3 of 10"
+    text = read(tmp_path / "pages", "results.html").split("<h2>Low builder trial</h2>")[1].split("</section>")[0]
+    assert "<tr>" + "".join(f"<th>{h}</th>" for h in TRIAL_HEAD) + "</tr>" in text
+    assert rows == [["Trial", "3", "1 of 3, 33 %", "0.50", "4 of 5, 80 %", "4.00", "1.67"],
+                    ["Baseline", "2", "1 of 2, 50 %", "0.50", "no data", "6.00", "3.00"]]
+    assert after == "<p>Fallbacks: 1</p>\n"
+
+
+def test_low_trial_card_full_stopped_and_no_cap(low_home, tmp_path):
+    cfg, personas = low_home
+    personas["roles"]["builder"]["low_runner_items"] = 3
+    assert low_card(cfg, personas, tmp_path)[0] == "Full"
+    st = state.load(cfg, "c3")
+    st["rounds_used"] = 2  # its limit: stopped wins over full
+    state.save(cfg, st)
+    assert low_card(cfg, personas, tmp_path)[0] == "Stopped: item c3 used all its rework rounds"
+    del personas["roles"]["builder"]["low_runner_items"]
+    assert low_card(cfg, personas, tmp_path)[0] == "Open: 3 items, no cap"
+
+
+def test_low_trial_card_escaped(low_home, tmp_path, monkeypatch):
+    monkeypatch.setattr(pages.machine, "trial_stop", lambda items: "item <b>&amp;</b> used all its rework rounds")
+    assert low_card(*low_home, tmp_path)[0] == "Stopped: item &lt;b&gt;&amp;amp;&lt;/b&gt; used all its rework rounds"
+
+
+def test_low_trial_card_no_trial(low_home, tmp_path):
+    cfg, personas = low_home
+    del personas["roles"]["builder"]["low_runner"], personas["roles"]["builder"]["low_runner_items"]
+    assert low_card(cfg, personas, tmp_path) == ("No trial.", [], "")
+    assert trial_card(cfg, personas, tmp_path) == ("No trial.", [])  # the card Builder trial stays last

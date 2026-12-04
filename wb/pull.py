@@ -1,11 +1,17 @@
 """`wb pull-answers --queue DIR`: answer case 2 waits from the files of the answer forms (see wb/README.md).
 
+A file of waits.html, with the option S, K or T and as qhash the ref of the open wait of the item (wb/pester.py),
+appends 1 snooze, ack or talk event line instead, for any case of wait and for a High tier ready with no merge.
+When the append fails, the file stays in DIR for the next pull and counts as neither answered nor refused.
+
 Each *.json file at the top of DIR is {"id": ..., "qhash": ..., "option": ...}. A good file answers its item
 with the option line through the code of `wb answer` and moves to DIR/done. Any other file is deleted, since it
 can hold a key, and DIR/refused gets 1 reason line for it, which never quotes the file.
 For a known id the pass holds the OS lock on answer.flock of the item, as `wb answer` does, from the load of
-the state to the save: 2 runs that overlap give 1 answer. A name in DIR/done and DIR/refused keeps at most the
-first 200 bytes of the part of the queue name before .json, cut at a whole UTF-8 character.
+the state to the save: 2 runs that overlap give 1 answer. Under the lock a run checks that the file is still at its
+path with the st_dev and st_ino that it read, else it skips the file; the move to DIR/done, and the delete and the
+reason of a refused file, come before the release: 2 pulls of 1 queue give 1 event line. A name in DIR/done and
+DIR/refused keeps at most the first 200 bytes of the part of the queue name before .json, cut at a whole UTF-8 character.
 """
 
 from __future__ import annotations
@@ -17,16 +23,18 @@ from contextlib import ExitStack
 from pathlib import Path
 
 from runner import UsageError
-from wb import machine, pages, state
+from wb import events, machine, pages, state
 
 MAX_BYTES = 4096
 NAME_BYTES = 200
 FIELDS = {"id", "qhash", "option"}
+ACTIONS = {"S": "snooze", "K": "ack", "T": "talk"}  # the option of a file of waits.html, its qhash the ref of the wait
 
 
 def check(cfg: dict, data: bytes, held: ExitStack) -> tuple[dict, str] | str:
-    """(the state, the option line) of a good file, or the reason of a refusal. For a known id, held takes
-    answer.flock of the item before the load of the state."""
+    """(the state, the option line) of a good file, (the state, (snooze, ack or talk, the ref)) of a good file of
+    waits.html, or the reason of a refusal. For a known id, held takes answer.flock of the item before the load of
+    the state."""
     try:
         f = json.loads(data.decode("utf-8"))
     except ValueError:
@@ -49,6 +57,11 @@ def check(cfg: dict, data: bytes, held: ExitStack) -> tuple[dict, str] | str:
     q = st.get("question") or {}
     if not (isinstance(q, dict) and isinstance(st.get("status"), str) and isinstance(st.get("answers"), list)):
         return "the state of the item cannot be read"
+    ref = (events.key(q.get("case"), q.get("text")) if st["status"] == "waiting"
+           else events.key("ready", f["id"]) if st["status"] == "ready" and st.get("tier") == "High"
+           and not st["records"].get("merge") else None)
+    if f["option"] in ACTIONS and f["qhash"] == ref:  # a button of waits.html; else the checks of an answer
+        return st, (ACTIONS[f["option"]], ref)
     if st["status"] == "waiting" and q.get("case") != 2:
         return f"the item waits at case {q.get('case')}, which the owner answers at the host terminal"
     why = machine.refusal(st)
@@ -110,23 +123,31 @@ def pull(cfg: dict, queue: str) -> tuple[int, int]:
                     # no link and no wait on a pipe that took the place of the file after the lstat
                     fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0))
                     with os.fdopen(fd, "rb") as fh:
-                        regular = stat.S_ISREG(os.fstat(fd).st_mode)
+                        info = os.fstat(fd)
+                        regular = stat.S_ISREG(info.st_mode)
+                        ident = (info.st_dev, info.st_ino)
                         data = fh.read(MAX_BYTES + 1) if regular else b""
                     result = ("the file is not a regular file" if not regular
                               else "the file is above 4096 bytes" if len(data) > MAX_BYTES
                               else check(cfg, data, held))
+                    seen = os.lstat(path)  # under the lock: another run may have taken or replaced the file
+                    if (seen.st_dev, seen.st_ino) != ident:
+                        continue
             except FileNotFoundError:  # another run took it
                 continue
             except OSError:  # no read right, a link that took the place of the file: never a stop of the run
                 result = "the file cannot be read"
             if not isinstance(result, str):
                 st, line = result
-                machine.store(cfg, st, (line + "\n").encode("utf-8"))
-        if isinstance(result, str):
-            path.unlink(missing_ok=True)  # first: a refused file can hold a key, also in bad JSON
-            free(refused, short(path.name) + ".reason").write_text(result + "\n", encoding="utf-8")
-            bad += 1
-            continue
-        path.rename(free(done, short(path.name)))
-        answered += 1
+                if isinstance(line, tuple):  # Snooze, Ack or Talk: 1 event line for wb pester
+                    if not events.append(cfg, line[0], st["id"], ref=line[1]):
+                        continue  # the warning of append is the error line; the file stays for the next pull
+                else:
+                    machine.store(cfg, st, (line + "\n").encode("utf-8"))
+                path.rename(free(done, short(path.name)))  # before the release of the lock of the item
+                answered += 1
+            else:
+                path.unlink(missing_ok=True)  # first: a refused file can hold a key, also in bad JSON
+                free(refused, short(path.name) + ".reason").write_text(result + "\n", encoding="utf-8")
+                bad += 1
     return answered, bad

@@ -13,8 +13,9 @@ You build 1 item from its spec. You did not write the spec, and you do not revie
 
 ## The job
 
-1. Read the spec, the spec-check notes and the code that the ACs touch. Read `AGENTS.md` and the decision rights (`process/decision-rights.md`).
+1. Read the spec, the spec-check notes and the code that the ACs touch. Read `AGENTS.md`, the decision rights (`process/decision-rights.md`) and the Builder part of `process/meeseeks.md`.
 2. Build each AC with the test that proves it. Make 1 commit for each AC where practical.
+   Run the tests with the test wrapper of the Inputs block. Read the full log only when the summary does not explain a failure. Never pipe a test run through `head` or `tail`: the pipe hides the exit code. A repository whose tests are not pytest keeps the commands of its brief.
 3. Show that each new test fails on the base before your change (red first).
 4. Run the self-check of stage 3 (`process/stages.md`):
    - a mutation probe on your own tests: break the code on purpose, confirm that a test fails, and give each surviving mutant a test or a reason;

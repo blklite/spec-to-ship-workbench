@@ -33,6 +33,8 @@ Add 2 decimal fields to User Story and to Bug, and show both on the form:
 
 The reference names are `tracker.subagent_cost_field` and `tracker.main_session_cost_field` in the example config. Measure both with `cost/cost.py session` ([cost/README.md](../cost/README.md)).
 
+When `[ado]` sync is enabled (`wb/README.md`), `wb intake` also writes the spec's Value points (1 to 10) to the built-in Agile field **Business Value** (`Microsoft.VSTS.Common.BusinessValue`) after the intake state sync. No custom field is needed.
+
 ## 4. Conventions
 
 - [ ] The description of each work item links to its spec under `specs/`.

@@ -1,4 +1,4 @@
-"""The build commits, the script pushes. After
+"""the build commits, the script pushes. After
 `BUILD: READY <sha>` the script checks that <sha> is the head of the work
 folder, pushes the branch and opens 1 pull request; after a rework it commits
 and pushes again. The token goes only to the push and the API call.
@@ -29,7 +29,7 @@ from wb_fakes import HEAD, ONE_DOLLAR, SPEC, git, make_work_tree, reply, start
 GO = "SPEC-CHECK 7: GO"
 READY = "BUILD: READY " + HEAD
 CLOSE = "REVIEW: CLOSE"
-REWORK = "REVIEW: REWORK - 1 blocking"
+REWORK = "[High] Certain a.py:1 - a wrong field (blocking)\nREVIEW: REWORK - 1 blocking"
 CR_CLEAN = "CODE-REVIEW: 0 findings (0 critical, 0 high, 0 medium, 0 low)"
 DONE = "REWORK: DONE"
 REAL_PUBLISH = push.publish
@@ -231,7 +231,7 @@ def test_an_error_text_holds_no_token(item, monkeypatch):
 
 
 def test_a_broken_api_response_waits(item, monkeypatch):
-    """An HTTPException of the pull request call is a PushError."""
+    """an HTTPException of the pull request call is a PushError."""
     on_step(monkeypatch, "builder", build_commits)
 
     def broken(method, url, tok, body=None):
@@ -485,7 +485,7 @@ def test_an_answer_after_a_failed_push_retries_only_the_push(item, monkeypatch):
     build = machine.head(item["work"])
     answer(item)
     st = run(item)
-    assert item["r"].roles() == ["spec-checker", "builder", "reviewer", "second-reviewer"]
+    assert item["r"].roles() == ["spec-checker", "builder", "second-reviewer", "reviewer"]
     assert st["status"] == "ready" and remote_head(item) == build == st["pushed"] and calls == [build, build]
 
 
@@ -504,7 +504,7 @@ def test_a_head_that_changed_after_ready_runs_the_build_again(item, monkeypatch)
     git(item["work"], "commit", "-q", "--allow-empty", "-m", "the owner's commit")
     answer(item)
     st = run(item)
-    assert item["r"].roles() == ["spec-checker", "builder", "builder", "reviewer", "second-reviewer"]
+    assert item["r"].roles() == ["spec-checker", "builder", "builder", "second-reviewer", "reviewer"]
     assert st["status"] == "ready" and remote_head(item) == st["steps"][2]["head_after"]
 
 
@@ -537,7 +537,7 @@ def test_a_ready_sha_that_is_not_the_head_after_runs_the_build_again(item, monke
     git(item["work"], "reset", "-q", "--hard", shas["A"])
     answer(item)
     st = run(item)
-    assert item["r"].roles() == ["spec-checker", "builder", "builder", "reviewer", "second-reviewer"]
+    assert item["r"].roles() == ["spec-checker", "builder", "builder", "second-reviewer", "reviewer"]
     assert [sha for sha, _ in calls] == [st["steps"][2]["head_after"]] != [shas["A"]]
     assert calls[0][1] == ["spec-checker", "builder", "builder"]
 
@@ -546,7 +546,7 @@ def test_a_new_intake_does_not_retry_the_push(item, monkeypatch):
     failed_push(item, monkeypatch)
     assert intake.intake(item["cfg"], str(SPEC), "7") == []
     st = run(item)
-    assert item["r"].roles() == ["spec-checker", "builder", "spec-checker", "builder", "reviewer", "second-reviewer"]
+    assert item["r"].roles() == ["spec-checker", "builder", "spec-checker", "builder", "second-reviewer", "reviewer"]
     assert st["status"] == "ready" and remote_head(item) == st["steps"][3]["head_after"]
 
 
@@ -601,7 +601,7 @@ def test_many_uncommitted_files_give_a_short_list_and_a_file(item, monkeypatch):
 
 
 def test_ten_uncommitted_files_name_all_ten(item, monkeypatch):
-    """Exactly 10 paths, with no ` more`."""
+    """exactly 10 paths, with no ` more`."""
     names = [f"p{k:02d}.txt" for k in range(10)]
 
     def build(folder):
@@ -618,7 +618,7 @@ def test_ten_uncommitted_files_name_all_ten(item, monkeypatch):
 
 
 def test_a_passed_change_check_removes_the_change_list(item, monkeypatch):
-    """No old uncommitted.txt after the owner removes the changes."""
+    """no old uncommitted.txt after the owner removes the changes."""
     def build(folder):
         build_commits(folder)
         (folder / "extra.txt").write_text("new\n", encoding="utf-8")
@@ -636,7 +636,7 @@ def test_a_passed_change_check_removes_the_change_list(item, monkeypatch):
 
 @pytest.mark.skipif(sys.platform == "win32", reason="Windows has no line feed in a file name")
 def test_a_path_with_a_line_feed_takes_one_line(item, monkeypatch):
-    """A path with a control character is quoted as JSON; a plain path stays."""
+    """a path with a control character is quoted as JSON; a plain path stays."""
     def build(folder):
         build_commits(folder)
         for name in ("a\nb.txt", "c.txt"):
@@ -652,7 +652,7 @@ def test_a_path_with_a_line_feed_takes_one_line(item, monkeypatch):
 
 @pytest.mark.skipif(sys.platform == "win32", reason="Windows has no quote, backslash or U+007F in a file name")
 def test_a_quote_a_backslash_and_u007f_are_quoted_and_other_text_stays(item, monkeypatch):
-    """The characters ", \\ and U+007F give the JSON form, with no ASCII escape; ü stays."""
+    """", \\ and U+007F give the JSON form, with no ASCII escape; ü stays."""
     def build(folder):
         build_commits(folder)
         for name in ('d"e.txt', "f\\g.txt", "h\x7f.txt", "ü.txt"):

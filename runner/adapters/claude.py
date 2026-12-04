@@ -5,9 +5,17 @@ Runner table:
     adapter = "claude"
     model = "<full model id>"            --model
     allowed_tools = ["Read", ...]        --allowedTools (default: none)
+    tools = ["Read", ...]                --tools (default: allowed_tools); each
+                                         name must be in allowed_tools
     setting_sources = []                 --setting-sources (default: none)
     permission_mode = "default"          --permission-mode: default, dontAsk or plan
                                          (always passed; default: default)
+
+It always passes --tools, with the tools list else allowed_tools ("" for
+none), and --disable-slash-commands: a step loads only those built-in tools
+and no skill, slash command or Skill tool. A skills or slash_commands key, and
+the tool name default (which --tools loads as every built-in tool), are
+usage errors.
 
 It always passes --strict-mcp-config, so that no settings file and no MCP
 config adds a permission, a hook, a plugin or a server beyond what the
@@ -52,7 +60,7 @@ from pathlib import Path
 from runner import UsageError
 from runner.adapters import Reply, check_keys, check_value, count
 
-KEYS = {"allowed_tools", "setting_sources", "permission_mode"}
+KEYS = {"allowed_tools", "tools", "setting_sources", "permission_mode"}
 FORBIDDEN_KEYS = {
     "dangerously_skip_permissions": "the runner never skips the permission checks",
     "allow_dangerously_skip_permissions": "the runner never skips the permission checks",
@@ -60,6 +68,8 @@ FORBIDDEN_KEYS = {
     "settings": "the runner config is the only source of permission",
     "add_dir": "the step works in its folder only",
     "extra_args": "no argument is passed through",
+    "skills": "a worker step loads no skill or slash command",
+    "slash_commands": "a worker step loads no skill or slash command",
 }
 FORBIDDEN_ARGS = {
     "--dangerously-skip-permissions", "--allow-dangerously-skip-permissions",
@@ -98,8 +108,17 @@ def _list(name: str, table: dict, key: str) -> list[str]:
 def validate(name: str, table: dict) -> None:
     check_keys(name, table, KEYS, FORBIDDEN_KEYS)
     check_value(name, "model", table["model"])
-    for tool in _list(name, table, "allowed_tools"):
+    allowed = _list(name, table, "allowed_tools")
+    for tool in allowed:
         check_value(name, "allowed_tools", tool, TOOL)
+        # --tools takes default as every built-in tool; tools is a subset, so this covers it too
+        if tool.lower() == "default":
+            raise UsageError(f"runner {name}: allowed_tools names {tool}, which --tools loads as every built-in tool")
+    # tools can only narrow allowed_tools: what loads, never what is approved
+    for tool in _list(name, table, "tools"):
+        check_value(name, "tools", tool, TOOL)
+        if tool not in allowed:
+            raise UsageError(f"runner {name}: tools names {tool}, which allowed_tools does not name")
     for source in _list(name, table, "setting_sources"):
         if source not in SETTING_SOURCES:
             raise UsageError(f"runner {name}: setting_sources takes {sorted(SETTING_SOURCES)}, got {source!r}")
@@ -145,6 +164,8 @@ def argv(table: dict, exe: str, folder: Path) -> list[str]:
     tools = table.get("allowed_tools") or []
     if tools:
         cmd += ["--allowedTools", ",".join(tools)]
+    # always passed, also empty: --allowedTools only approves, these 2 remove what may load
+    cmd += ["--tools", ",".join(table.get("tools", tools)), "--disable-slash-commands"]
     # always passed: else a setting source that the table names could set
     # its own permissions.defaultMode
     cmd += ["--permission-mode", table.get("permission_mode", DEFAULT_MODE)]

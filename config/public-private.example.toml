@@ -1,0 +1,37 @@
+# An example private file of scripts/public_export.py (docs/public-export.md). Invented values only.
+#
+# Copy it OUTSIDE the repo, to ~/.config/workbench/public-private.toml (export.private_file of
+# config/public-export.toml) or to the path of --private, make it readable by you only
+# (chmod 600), and put your own private words in it. Never commit the filled file.
+#
+# It holds the same [[exclude]] and [[replace]] kinds as the public config; they run after the
+# public rules of the same kind. `names` is a list of literal terms: the scan stops the export
+# when one is in a file text or a path of the result, case-insensitive. Give each name a replace
+# rule too, so that the export replaces it before the scan looks for it.
+
+names = ["Placeholder-Person", "Placeholder-Town", "placeholder-product"]
+
+# a private-only folder
+[[exclude]]
+glob = "notes/placeholder-private/**"
+
+# a person, a city and its zone, a product: neutral words instead
+[[replace]]
+glob = "**"
+regex = '(?i)placeholder-person'
+replacement = "the owner"
+
+[[replace]]
+glob = "**"
+regex = 'Placeholder-Town'
+replacement = "a city"
+
+[[replace]]
+glob = "**"
+regex = 'Placeholder/Zone'
+replacement = "UTC"
+
+[[replace]]
+glob = "**"
+regex = '(?i)placeholder-product'
+replacement = "a product"

@@ -5,3 +5,5 @@
 # of a listed commit. A hit in a file of that commit, in a tag or in any other
 # commit still counts. Lines that start with # and empty lines are skipped.
 # A new entry needs the owner's approval.
+
+# commit message

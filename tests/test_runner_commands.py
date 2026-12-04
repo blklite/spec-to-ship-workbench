@@ -1,4 +1,4 @@
-"""A run with no command is not a result.
+"""a run with no command is not a result.
 
 The codex adapter counts the command items of the run (`commands` in the
 counters). With `require_commands = true` the step is UNAVAILABLE when no

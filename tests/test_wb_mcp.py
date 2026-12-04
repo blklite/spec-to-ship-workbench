@@ -1,4 +1,4 @@
-"""The MCP server over the wb command (wb/mcp.py). JSON-RPC 2.0
+"""the MCP server over the wb command (wb/mcp.py). JSON-RPC 2.0
 over stdio, 1 message for each line; 4 tools, each the wb command of the same
 name; no approve tool; each error is 1 line with no path outside the item
 folder."""
@@ -23,7 +23,7 @@ from wb_fakes import GOOD_SPEC_TEXT, HEAD, start
 
 GO = "SPEC-CHECK 7: GO"
 READY = "BUILD: READY " + HEAD
-REWORK = "REVIEW: REWORK - 1 blocking"
+REWORK = "[High] Certain a.py:1 - a wrong field (blocking)\nREVIEW: REWORK - 1 blocking"
 CR_CLEAN = "CODE-REVIEW: 0 findings (0 critical, 0 high, 0 medium, 0 low)"
 INIT = {"jsonrpc": "2.0", "id": 1, "method": "initialize",
         "params": {"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "fake", "version": "1"}}}
@@ -119,11 +119,13 @@ def test_an_unknown_tool_is_a_jsonrpc_error(name):
 def test_tools_list_is_exactly_the_4_tools():
     tools = mcp.handle({"jsonrpc": "2.0", "id": 5, "method": "tools/list"})["result"]["tools"]
     assert {t["name"]: t["inputSchema"]["required"] for t in tools} == {
-        "wb_status": [], "wb_intake": ["id", "spec"], "wb_answer": ["id", "answer"], "wb_run_next": ["id"]}
+        "wb_status": [], "wb_intake": ["id", "spec"], "wb_answer": ["id", "answer"], "wb_rework": ["id", "answer"],
+        "wb_run_next": ["id"], "wb_wait": ["ids"]}
     for t in tools:
         assert t["inputSchema"]["type"] == "object" and t["description"]
-        optional = {"repo"} if t["name"] == "wb_intake" else set()
-        assert set(t["inputSchema"]["properties"]) == {"id", *t["inputSchema"]["required"], *optional}
+        optional = {"wb_status": {"id"}, "wb_intake": {"repo"}, "wb_answer": {"by"},
+                    "wb_wait": {"seconds"}}.get(t["name"], set())
+        assert set(t["inputSchema"]["properties"]) == {*t["inputSchema"]["required"], *optional}
 
 
 # AC 3: the same behavior as the CLI
@@ -140,8 +142,10 @@ def test_wb_intake_text_equals_cli(tmp_path, monkeypatch, capsys):
     cfg, personas = make_cfg(tmp_path)
     spec = tmp_path / "spec.md"
     spec.write_text(GOOD_SPEC_TEXT, encoding="utf-8", newline="\n")
-    assert tool(cfg, personas, "wb_intake", id="8", spec=GOOD_SPEC_TEXT) == ("WB: INTAKE OK 8", False)
-    assert cli(cfg, personas, capsys, "intake", str(spec), "--id", "9") == "WB: INTAKE OK 9"
+    assert tool(cfg, personas, "wb_intake", id="8", spec=GOOD_SPEC_TEXT) == (
+        "NOTE: no ruling check is configured\nWB: INTAKE OK 8", False)
+    assert cli(cfg, personas, capsys, "intake", str(spec), "--id", "9") == (
+        "NOTE: no ruling check is configured\nWB: INTAKE OK 9")
     st8, st9 = state.load(cfg, "8"), state.load(cfg, "9")
     assert st8["spec"]["sha256"] == st9["spec"]["sha256"] and st8["stage"] == st9["stage"] == "spec-check"
     stored = state.item_dir(cfg, "8") / "specs"
@@ -181,6 +185,59 @@ def test_wb_run_next_text_equals_cli(item, spawned, capsys):
     assert tool(cfg, personas, "wb_run_next", id="7") == ("WB: READY 7", False)
     assert cli(cfg, personas, capsys, "run-next", "7") == "WB: READY 7"
     assert len(spawned) == 2  # not running: no child
+
+
+def at_ready(cfg) -> None:
+    st = state.load(cfg, "7")
+    st.update(stage="delivery", status="ready")
+    state.save(cfg, st)
+
+
+@pytest.fixture
+def temp(tmp_path, monkeypatch):
+    folder = tmp_path / "tmp"
+    folder.mkdir()
+    monkeypatch.setattr(tempfile, "tempdir", str(folder))
+    return folder
+
+
+def test_wb_rework_text_equals_cli(item, temp, tmp_path, capsys, monkeypatch):
+    """wb_rework is wb rework --by main with the answer in a temp file."""
+    cfg, personas, _ = item
+    at_ready(cfg)
+    saved = snapshot(cfg)[0]
+    argvs = []
+    real = mcp.cli.main
+    monkeypatch.setattr(mcp.cli, "main", lambda argv, **k: (argvs.append(argv), real(argv, **k))[1])
+    assert tool(cfg, personas, "wb_rework", id="7", answer="Repair it.\n") == ("WB: REWORK OK 7 round 1", False)
+    assert argvs[0][:-1] == ["rework", "7", "--by", "main", "--file"]
+    assert os.path.dirname(argvs[0][-1]) == str(temp)
+    st = state.load(cfg, "7")
+    assert (st["stage"], st["status"]) == ("rework", "running") and st["records"]["reworks"][0]["by"] == "main"
+    assert open(st["answers"][0], encoding="utf-8", newline="").read() == "Repair it.\n"
+    (state.item_dir(cfg, "7") / "state.json").write_bytes(saved)  # the same state again, for the CLI
+    answer = tmp_path / "answer.md"
+    answer.write_text("Repair it.\n", encoding="utf-8")
+    assert cli(cfg, personas, capsys, "rework", "7", "--file", str(answer), "--by", "main") == "WB: REWORK OK 7 round 1"
+
+
+def test_rework_removes_its_temp_file(item, temp):
+    cfg, personas, _ = item
+    assert tool(cfg, personas, "wb_rework", id="7", answer="Repair it.")[1]  # a running item: a refusal
+    assert list(temp.iterdir()) == []
+    at_ready(cfg)
+    assert tool(cfg, personas, "wb_rework", id="7", answer="Repair it.") == ("WB: REWORK OK 7 round 1", False)
+    assert list(temp.iterdir()) == []
+
+
+def test_a_refused_rework_is_1_line(item, temp):
+    cfg, personas, _ = item
+    at_ready(cfg)
+    before = snapshot(cfg)
+    text, is_error = tool(cfg, personas, "wb_rework", id="7", answer=" \n ")
+    assert (text, is_error) == ("WB: REWORK REFUSE 7 - the answer is empty", True)
+    assert_one_line(text, cfg, "7")
+    assert snapshot(cfg) == before and list(temp.iterdir()) == []
 
 
 def test_cli_output_does_not_reach_the_protocol_channel(item, capsys):
@@ -270,7 +327,8 @@ def test_intake_on_a_case_2_wait_amends_the_spec(item):
     r.add("spec-checker", "SPEC-CHECK 7: QUESTIONS - 1 questions")
     assert machine.run_next(cfg, personas, "7")["question"]["case"] == 2
     amended = GOOD_SPEC_TEXT + "\nThe answer.\n"
-    assert tool(cfg, personas, "wb_intake", id="7", spec=amended) == ("WB: INTAKE OK 7", False)
+    assert tool(cfg, personas, "wb_intake", id="7", spec=amended) == (
+        "NOTE: no ruling check is configured\nWB: INTAKE OK 7", False)
     st = state.load(cfg, "7")
     assert (st["status"], st["stage"]) == ("running", "spec-check")
     assert open(st["spec"]["path"], encoding="utf-8").read() == amended
@@ -288,7 +346,7 @@ def assert_one_line(text, cfg, item_id=None):
 
 
 @pytest.mark.parametrize("bad", ["../x", "-x", "a/b", "", "x" * 65])
-@pytest.mark.parametrize("name", ["wb_status", "wb_intake", "wb_answer", "wb_run_next"])
+@pytest.mark.parametrize("name", ["wb_status", "wb_intake", "wb_answer", "wb_rework", "wb_run_next"])
 def test_bad_id_is_error(item, name, bad):
     cfg, personas, _ = item
     args = {"id": bad, "spec": GOOD_SPEC_TEXT, "answer": "x"}
@@ -351,7 +409,8 @@ def test_a_refused_amendment_keeps_the_accepted_spec(item):
 def test_a_refused_amendment_of_a_waiting_item_keeps_its_spec_file(tmp_path):
     from wb_fakes import make_cfg
     cfg, personas = make_cfg(tmp_path)
-    assert tool(cfg, personas, "wb_intake", id="8", spec=GOOD_SPEC_TEXT) == ("WB: INTAKE OK 8", False)
+    assert tool(cfg, personas, "wb_intake", id="8", spec=GOOD_SPEC_TEXT) == (
+        "NOTE: no ruling check is configured\nWB: INTAKE OK 8", False)
     st = state.load(cfg, "8")
     st.update(status="waiting", question={"case": 2, "text": "x", "run_folder": None})
     state.save(cfg, st)
@@ -508,7 +567,7 @@ def test_a_spec_of_exactly_max_kb_reaches_the_check(tmp_path):
     from wb_fakes import make_cfg
     cfg, personas = make_cfg(tmp_path)
     assert tool(cfg, personas, "wb_intake", id="8", spec=padded(GOOD_SPEC_TEXT, cfg["specs"]["max_kb"] * 1024)) == (
-        "WB: INTAKE OK 8", False)
+        "NOTE: no ruling check is configured\nWB: INTAKE OK 8", False)
 
 
 # a refused intake leaves no new file
@@ -548,7 +607,8 @@ def test_an_error_after_the_state_is_saved_keeps_the_spec_it_names(tmp_path, mon
 def test_the_same_spec_sent_twice_keeps_its_file(tmp_path):
     from wb_fakes import make_cfg
     cfg, personas = make_cfg(tmp_path)
-    assert tool(cfg, personas, "wb_intake", id="8", spec=GOOD_SPEC_TEXT) == ("WB: INTAKE OK 8", False)
+    assert tool(cfg, personas, "wb_intake", id="8", spec=GOOD_SPEC_TEXT) == (
+        "NOTE: no ruling check is configured\nWB: INTAKE OK 8", False)
     text, is_error = tool(cfg, personas, "wb_intake", id="8", spec=GOOD_SPEC_TEXT)
     assert is_error and text.startswith("WB: INTAKE REFUSE 8 - 1 problems: item 8 exists and does not wait")
     st = state.load(cfg, "8")
@@ -558,12 +618,14 @@ def test_the_same_spec_sent_twice_keeps_its_file(tmp_path):
 def test_an_old_spec_sent_again_keeps_its_file(tmp_path):
     from wb_fakes import make_cfg
     cfg, personas = make_cfg(tmp_path)
-    assert tool(cfg, personas, "wb_intake", id="8", spec=GOOD_SPEC_TEXT) == ("WB: INTAKE OK 8", False)
+    assert tool(cfg, personas, "wb_intake", id="8", spec=GOOD_SPEC_TEXT) == (
+        "NOTE: no ruling check is configured\nWB: INTAKE OK 8", False)
     old = state.load(cfg, "8")["spec"]["path"]
     st = state.load(cfg, "8")
     st.update(status="waiting", question={"case": 2, "text": "x", "run_folder": None})
     state.save(cfg, st)
-    assert tool(cfg, personas, "wb_intake", id="8", spec=GOOD_SPEC_TEXT + "\nmore\n") == ("WB: INTAKE OK 8", False)
+    assert tool(cfg, personas, "wb_intake", id="8", spec=GOOD_SPEC_TEXT + "\nmore\n") == (
+        "NOTE: no ruling check is configured\nWB: INTAKE OK 8", False)
     text, is_error = tool(cfg, personas, "wb_intake", id="8", spec=GOOD_SPEC_TEXT)  # running now: refused
     assert is_error and state.load(cfg, "8")["spec"]["path"] != old
     assert open(old, encoding="utf-8").read() == GOOD_SPEC_TEXT
@@ -631,8 +693,10 @@ def test_wb_intake_with_repo_gives_the_state_of_the_cli(tmp_path, capsys):
     cfg["repos"] = {"widget": "https://github.com/example/widget.git"}
     spec = tmp_path / "spec.md"
     spec.write_text(GOOD_SPEC_TEXT, encoding="utf-8", newline="\n")
-    assert tool(cfg, personas, "wb_intake", id="8", spec=GOOD_SPEC_TEXT, repo="widget") == ("WB: INTAKE OK 8", False)
-    assert cli(cfg, personas, capsys, "intake", str(spec), "--id", "9", "--repo", "widget") == "WB: INTAKE OK 9"
+    assert tool(cfg, personas, "wb_intake", id="8", spec=GOOD_SPEC_TEXT, repo="widget") == (
+        "NOTE: no ruling check is configured\nWB: INTAKE OK 8", False)
+    assert cli(cfg, personas, capsys, "intake", str(spec), "--id", "9", "--repo", "widget") == (
+        "NOTE: no ruling check is configured\nWB: INTAKE OK 9")
     w8, w9 = state.load(cfg, "8")["work"], state.load(cfg, "9")["work"]
     assert (w8["repo"], w8["url"]) == (w9["repo"], w9["url"]) == ("widget", "https://github.com/example/widget.git")
     text, is_error = tool(cfg, personas, "wb_intake", id="10", spec=GOOD_SPEC_TEXT, repo="nope")
@@ -649,3 +713,424 @@ def test_wb_intake_with_a_bad_repo_is_an_error_with_no_state(tmp_path, bad):
     text, is_error = tool(cfg, personas, "wb_intake", id="8", spec=GOOD_SPEC_TEXT, repo=bad)
     assert is_error and text.startswith("wb_intake: bad repo ")
     assert not state.item_dir(cfg, "8").exists()
+
+
+# Rework 815 round 1, point 1: the by of an answer through MCP
+
+
+def answer_events(cfg) -> list[dict]:
+    from wb import events
+    path = state.home(cfg) / events.FILE
+    lines = path.read_text(encoding="utf-8").splitlines() if path.exists() else []
+    return [ev for ev in map(json.loads, lines) if ev["kind"] == "answer"]
+
+
+@pytest.mark.parametrize("args, by", [({"by": "main"}, "main"), ({"by": "owner"}, "owner"), ({}, "owner")])
+def test_wb_answer_passes_by_to_the_answer_event(item, args, by):
+    cfg, personas, r = item
+    r.add("spec-checker", GO).add("builder", "BUILD: BLOCKED - which colour?")
+    machine.run_next(cfg, personas, "7")
+    assert tool(cfg, personas, "wb_answer", id="7", answer="Blue.\n", **args) == ("WB: ANSWER OK 7", False)
+    got = answer_events(cfg)
+    assert len(got) == 1 and got[0]["item"] == "7" and got[0]["by"] == by
+
+
+@pytest.mark.parametrize("bad", ["", "Main", "--by", "-x", "someone"])
+def test_wb_answer_with_a_bad_by_is_an_error_and_state_unchanged(item, bad):
+    cfg, personas, r = item
+    r.add("spec-checker", GO).add("builder", "BUILD: BLOCKED - which colour?")
+    machine.run_next(cfg, personas, "7")
+    saved = snapshot(cfg)
+    text, is_error = tool(cfg, personas, "wb_answer", id="7", answer="Blue.\n", by=bad)
+    assert is_error and text == f"wb_answer: bad by {bad!r}: use main or owner"
+    assert snapshot(cfg) == saved and answer_events(cfg) == []
+
+
+def test_the_answer_schema_has_by_as_optional():
+    schema = mcp.SCHEMAS["wb_answer"]
+    assert schema["properties"]["by"]["type"] == "string" and "by" not in schema["required"]
+    assert "main" in schema["properties"]["by"]["description"] and "owner" in schema["properties"]["by"]["description"]
+
+
+def test_the_readme_row_of_wb_answer_names_by():
+    row = next(x for x in (ROOT / "wb" / "README.md").read_text(encoding="utf-8").splitlines()
+               if x.startswith("| `wb_answer` |"))
+    assert "optional `by`" in row and "`main`" in row and "`owner`" in row and "--by" in row
+
+
+# a front end clears no wait of case 1, 3 or 4, under the lock
+
+
+def unpriced(item):
+    """A real wait after an unpriced step: case 1 with no budget key."""
+    from wb_fakes import ONE_DOLLAR, reply
+    cfg, personas, r = item
+    r.add("spec-checker", reply(GO, ONE_DOLLAR, model="fake-model"))
+    st = machine.run_next(cfg, personas, "7")
+    assert st["steps"][-1]["usd"] == "unpriced" and st["status"] == "waiting"
+    assert st["question"]["case"] == 1 and "budget" not in st["question"]
+    return cfg, personas
+
+
+def high_wait(tmp_path, monkeypatch):
+    cfg, personas, r = start(tmp_path, monkeypatch, spec_text=GOOD_SPEC_TEXT.replace("**Tier:** Medium",
+                                                                                     "**Tier:** High"))
+    r.add("spec-checker", GO)
+    assert machine.run_next(cfg, personas, "7")["question"]["case"] == 3
+    return cfg, personas
+
+
+def owner_wait(kind, tmp_path, monkeypatch):
+    if kind == "high":
+        return high_wait(tmp_path, monkeypatch)
+    item = start(tmp_path, monkeypatch)
+    return unpriced(item) if kind == "unpriced" else wait_at(item, 4)
+
+
+def full(cfg) -> tuple:
+    """The snapshot with the events."""
+    ev = state.home(cfg) / "events.jsonl"
+    return snapshot(cfg), ev.read_bytes() if ev.exists() else None, specs(cfg)
+
+
+HOST = "waits for the owner at the host terminal"
+ANSWER_WHY = {"unpriced": f"case 1 (the budget stop) {HOST}", "round": f"case 4 (the round limit) {HOST}",
+              "high": "case 3 waits for wb approve 7 high"}  # refusal() comes first and keeps its text
+INTAKE_WHY = {"unpriced": f"case 1 (the budget stop) {HOST}", "round": f"case 4 (the round limit) {HOST}",
+              "high": f"case 3 (the High tier wait) {HOST}"}
+
+
+def test_answer_on_an_unpriced_wait_is_error_and_state_unchanged(item):
+    cfg, personas = unpriced(item)
+    before = full(cfg)
+    assert tool(cfg, personas, "wb_answer", id="7", answer="go on") == (
+        f"WB: ANSWER REFUSE 7 - case 1 (the budget stop) {HOST}", True)
+    assert full(cfg) == before
+
+
+@pytest.mark.parametrize("kind", ["unpriced", "round", "high"])
+def test_answer_with_no_early_check_is_refused_under_the_lock(kind, tmp_path, monkeypatch):
+    cfg, personas = owner_wait(kind, tmp_path, monkeypatch)
+    monkeypatch.setattr(mcp, "_owner_wait", lambda *a: None)
+    before = full(cfg)
+    assert tool(cfg, personas, "wb_answer", id="7", answer="go on") == (f"WB: ANSWER REFUSE 7 - {ANSWER_WHY[kind]}",
+                                                                        True)
+    assert full(cfg) == before
+
+
+def stale(cfg, monkeypatch, case):
+    """The early check and the loads before the lock see a wait of case (None: no wait); under the lock, the
+    state of now."""
+    real = (state.item_dir(cfg, "7") / "state.json").read_bytes()
+    st = state.load(cfg, "7")
+    if case is None:
+        st.update(status="running", question=None)
+    else:
+        st["question"] = {"case": case, "text": "which colour?"}
+    state.save(cfg, st)
+    lock = state.answer_lock
+
+    def locked(c, item_id):
+        (state.item_dir(cfg, "7") / "state.json").write_bytes(real)
+        return lock(c, item_id)
+
+    monkeypatch.setattr(state, "answer_lock", locked)
+    return real
+
+
+@pytest.mark.parametrize("seen", [2, None])
+@pytest.mark.parametrize("kind", ["unpriced", "round", "high"])
+def test_answer_on_a_stale_read_is_refused_under_the_lock(kind, seen, tmp_path, monkeypatch):
+    cfg, personas = owner_wait(kind, tmp_path, monkeypatch)
+    before = full(cfg)
+    stale(cfg, monkeypatch, seen)
+    assert tool(cfg, personas, "wb_answer", id="7", answer="go on") == (f"WB: ANSWER REFUSE 7 - {ANSWER_WHY[kind]}",
+                                                                        True)
+    assert full(cfg) == before
+
+
+@pytest.mark.parametrize("question,why", [({"case": 9, "text": "x"}, f"case 9 {HOST}"),
+                                          ({"text": "x"}, f"case unknown {HOST}"),
+                                          ({"case": None, "text": "x"}, f"case unknown {HOST}"),
+                                          (None, f"case unknown {HOST}")])
+def test_the_cli_front_end_refuses_a_case_with_no_name(item, tmp_path, capsys, question, why):
+    cfg, personas, _ = item
+    st = state.load(cfg, "7")
+    st.update(status="waiting", question=question)
+    state.save(cfg, st)
+    answer = tmp_path / "answer.md"
+    answer.write_text("go on", encoding="utf-8")
+    before = full(cfg)
+    assert cli(cfg, personas, capsys, "answer", "7", "--front-end", "--file", str(answer)) == (
+        f"WB: ANSWER REFUSE 7 - {why}")
+    spec = tmp_path / "spec.md"
+    spec.write_text(GOOD_SPEC_TEXT, encoding="utf-8")
+    assert cli(cfg, personas, capsys, "intake", str(spec), "--id", "7", "--front-end") == (
+        f"{why}\nWB: INTAKE REFUSE 7 - 1 problems")
+    assert full(cfg) == before
+
+
+@pytest.mark.parametrize("case", [[], [1], {}, {"n": 1}, True, 2.0, "2"])
+def test_the_cli_front_end_refuses_a_case_that_is_not_an_integer(item, tmp_path, capsys, case):
+    cfg, personas, _ = item
+    st = state.load(cfg, "7")
+    st.update(status="waiting", question={"case": case, "text": "x"})
+    state.save(cfg, st)
+    answer = tmp_path / "answer.md"
+    answer.write_text("go on", encoding="utf-8")
+    before = full(cfg)
+    assert cli(cfg, personas, capsys, "answer", "7", "--front-end", "--file", str(answer)) == (
+        f"WB: ANSWER REFUSE 7 - case unknown {HOST}")
+    spec = tmp_path / "spec.md"
+    spec.write_text(GOOD_SPEC_TEXT, encoding="utf-8")
+    assert cli(cfg, personas, capsys, "intake", str(spec), "--id", "7", "--front-end") == (
+        f"case unknown {HOST}\nWB: INTAKE REFUSE 7 - 1 problems")
+    assert full(cfg) == before
+
+
+@pytest.mark.parametrize("kind", ["unpriced", "round", "high"])
+def test_intake_with_no_early_check_is_refused(kind, tmp_path, monkeypatch):
+    cfg, personas = owner_wait(kind, tmp_path, monkeypatch)
+    monkeypatch.setattr(mcp, "_owner_wait", lambda *a: None)
+    before = full(cfg)
+    assert tool(cfg, personas, "wb_intake", id="7", spec=GOOD_SPEC_TEXT + "\nMore.\n") == (
+        f"WB: INTAKE REFUSE 7 - 1 problems: {INTAKE_WHY[kind]}", True)
+    assert full(cfg) == before
+
+
+@pytest.mark.parametrize("kind", ["unpriced", "round", "high"])
+def test_intake_on_a_stale_read_is_refused(kind, tmp_path, monkeypatch):
+    cfg, personas = owner_wait(kind, tmp_path, monkeypatch)
+    before = full(cfg)
+    real = (state.item_dir(cfg, "7") / "state.json").read_bytes()
+    st = state.load(cfg, "7")
+    st["question"] = {"case": 2, "text": "which colour?"}
+    state.save(cfg, st)
+    check = mcp._owner_wait
+
+    def early(*a):  # the early check sees case 2; the state changes before the CLI loads it
+        check(*a)
+        (state.item_dir(cfg, "7") / "state.json").write_bytes(real)
+
+    monkeypatch.setattr(mcp, "_owner_wait", early)
+    assert tool(cfg, personas, "wb_intake", id="7", spec=GOOD_SPEC_TEXT + "\nMore.\n") == (
+        f"WB: INTAKE REFUSE 7 - 1 problems: {INTAKE_WHY[kind]}", True)
+    assert full(cfg) == before
+
+
+def test_intake_refuses_a_case_2_that_is_2_0_under_the_lock(item, monkeypatch):
+    cfg, personas, r = item
+    r.add("spec-checker", "SPEC-CHECK 7: QUESTIONS - 1 questions")
+    assert machine.run_next(cfg, personas, "7")["question"]["case"] == 2
+    path = state.item_dir(cfg, "7") / "state.json"
+    seen = path.read_bytes()
+    st = state.load(cfg, "7")
+    st["question"]["case"] = 2.0  # equal to 2 in Python: cur != old is False
+    state.save(cfg, st)
+    now = path.read_bytes()
+    after = full(cfg)
+    path.write_bytes(seen)  # the early check and the first load see case 2
+    lock = state.answer_lock
+
+    def locked(c, item_id):
+        path.write_bytes(now)
+        return lock(c, item_id)
+
+    monkeypatch.setattr(state, "answer_lock", locked)
+    assert tool(cfg, personas, "wb_intake", id="7", spec=GOOD_SPEC_TEXT + "\nMore.\n") == (
+        f"WB: INTAKE REFUSE 7 - 1 problems: case unknown {HOST}", True)
+    assert full(cfg) == after
+
+
+def test_the_host_terminal_answers_an_unpriced_wait(item, tmp_path, capsys):
+    cfg, personas = unpriced(item)
+    answer = tmp_path / "answer.md"
+    answer.write_text("go on", encoding="utf-8")
+    assert cli(cfg, personas, capsys, "answer", "7", "--file", str(answer)) == "WB: ANSWER OK 7"
+    assert state.load(cfg, "7")["status"] == "running"
+
+
+def test_the_host_terminal_amends_an_unpriced_wait(item, tmp_path, capsys):
+    cfg, personas = unpriced(item)
+    spec = tmp_path / "spec.md"
+    spec.write_text(GOOD_SPEC_TEXT + "\nMore.\n", encoding="utf-8")
+    assert cli(cfg, personas, capsys, "intake", str(spec), "--id", "7") == (
+        "NOTE: no ruling check is configured\nWB: INTAKE OK 7")
+    assert state.load(cfg, "7")["stage"] == "spec-check"
+
+
+def test_the_cli_help_names_the_front_end_flag(capsys):
+    for command in ("answer", "intake"):
+        with pytest.raises(SystemExit):
+            main([command, "--help"])
+        assert "refuse a wait that the owner clears at the host terminal" in " ".join(capsys.readouterr().out.split())
+
+
+def test_a_front_end_intake_gives_only_the_wait_problem(item, tmp_path):
+    from wb import intake
+    cfg, personas = unpriced(item)
+    spec = tmp_path / "spec.md"
+    spec.write_text(GOOD_SPEC_TEXT + "\nTBD\n", encoding="utf-8")  # a spec problem too
+    assert intake.intake(cfg, str(spec), "7", personas=personas, front_end=True) == [f"case 1 (the budget stop) {HOST}"]
+
+
+def test_intake_with_no_flag_amends_an_unpriced_wait(item, tmp_path):
+    from wb import intake
+    cfg, personas = unpriced(item)
+    spec = tmp_path / "spec.md"
+    spec.write_text(GOOD_SPEC_TEXT + "\nMore.\n", encoding="utf-8")
+    assert intake.intake(cfg, str(spec), "7", personas=personas) == []
+
+
+def test_answer_with_no_flag_answers_an_unpriced_wait(item, tmp_path):
+    cfg, _ = unpriced(item)
+    answer = tmp_path / "answer.md"
+    answer.write_text("go on", encoding="utf-8")
+    assert machine.answer(cfg, "7", str(answer)) is None and state.load(cfg, "7")["status"] == "running"
+
+
+def test_a_front_end_intake_refuses_a_question_that_is_not_an_object(item, tmp_path):
+    from wb import intake
+    cfg, personas, _ = item
+    st = state.load(cfg, "7")
+    st.update(status="waiting", question="x")
+    state.save(cfg, st)
+    spec = tmp_path / "spec.md"
+    spec.write_text(GOOD_SPEC_TEXT, encoding="utf-8")
+    assert intake.intake(cfg, str(spec), "7", personas=personas, front_end=True) == [f"case unknown {HOST}"]
+
+
+# wb_wait MCP tool
+
+
+def _fake_wait_clock(monkeypatch, actions=None):
+    from wb import watch
+
+    t, sleeps, acts = [0.0], [], actions or {}
+
+    def sleep(s):
+        assert len(sleeps) < 50000
+        sleeps.append(s)
+        t[0] += s
+        for fn in acts.get(len(sleeps), []):
+            fn()
+
+    monkeypatch.setattr(watch, "clock", lambda: t[0])
+    monkeypatch.setattr(watch, "sleep", sleep)
+    return sleeps
+
+
+def test_wb_wait_schema_in_tools_list():
+    tools = {t["name"]: t for t in mcp.handle({"jsonrpc": "2.0", "id": 5, "method": "tools/list"})["result"]["tools"]}
+    schema = tools["wb_wait"]["inputSchema"]
+    assert schema["required"] == ["ids"] and set(schema["properties"]) == {"ids", "seconds"}
+    assert all(p["type"] == "string" for p in schema["properties"].values())
+
+
+def test_wb_wait_change_and_timeout_are_not_errors(item, monkeypatch):
+    from wb import events
+
+    cfg, personas, _ = item
+    log = state.home(cfg) / events.FILE
+
+    def change_with_bad_event():
+        log.parent.mkdir(parents=True, exist_ok=True)
+        with open(log, "ab") as f:
+            f.write(b"{bad json\n")
+        st = state.load(cfg, "7")
+        st["status"] = "waiting"
+        state.save(cfg, st)
+
+    _fake_wait_clock(monkeypatch, {1: [change_with_bad_event]})
+    text, is_error = tool(cfg, personas, "wb_wait", ids="7 7", seconds="10")
+    assert not is_error and text.startswith("WAIT: 7 stage=spec-check status=waiting ")
+    assert text.endswith(" was=spec-check/running cause=state")
+    _fake_wait_clock(monkeypatch)
+    assert tool(cfg, personas, "wb_wait", ids="7 7", seconds="5") == ("WAIT: TIMEOUT 7 after 5 s", False)
+
+
+@pytest.mark.parametrize("table,expected", [
+    ({}, 540), ({"default_seconds": 900, "mcp_max_seconds": 300}, 300),
+    ({"default_seconds": 120, "mcp_max_seconds": 300}, 120),
+])
+def test_wb_wait_default_seconds_uses_min_of_default_and_mcp_max(item, monkeypatch, table, expected):
+    cfg, personas, _ = item
+    if table:
+        cfg["wait"] = table
+    _fake_wait_clock(monkeypatch)
+    assert tool(cfg, personas, "wb_wait", ids="7") == (f"WAIT: TIMEOUT 7 after {expected} s", False)
+
+
+@pytest.mark.parametrize("bad,table,cap", [
+    ("", {}, 540), ("0", {}, 540), ("-5", {}, 540), ("5.0", {}, 540),
+    ("x", {}, 540), ("541", {}, 540), ("9" * 5000, {}, 540), ("11", {"mcp_max_seconds": 10}, 10),
+])
+def test_wb_wait_bad_seconds_is_error(item, monkeypatch, bad, table, cap):
+    cfg, personas, _ = item
+    if table:
+        cfg["wait"] = table
+    sleeps = _fake_wait_clock(monkeypatch)
+    assert tool(cfg, personas, "wb_wait", ids="7", seconds=bad) == (
+        f"wb_wait: seconds must be a whole number from 1 to {cap}", True) and sleeps == []
+
+
+@pytest.mark.parametrize("empty", ["", "   ", "\t\n"])
+def test_wb_wait_empty_ids_is_error(item, empty):
+    cfg, personas, _ = item
+    assert tool(cfg, personas, "wb_wait", ids=empty) == ("wb_wait: the argument ids holds no id", True)
+
+
+@pytest.mark.parametrize("bad", ["../x", "-x", "a/b", "7 ../x", "7 -x"])
+def test_wb_wait_bad_id_is_error(item, bad):
+    cfg, personas, _ = item
+    text, is_error = tool(cfg, personas, "wb_wait", ids=bad)
+    assert is_error and text.startswith("wb: bad item id ")
+    assert_one_line(text, cfg)
+
+
+def test_wb_wait_bad_config_runs_before_seconds_check(item):
+    cfg, personas, _ = item
+    cfg["wait"] = {"mcp_max_seconds": 0}
+    assert tool(cfg, personas, "wb_wait", ids="7", seconds="bad") == (
+        "wb: wait.mcp_max_seconds must be a whole number from 1 to 3600", True)
+
+
+def test_wb_wait_exit_2_gives_last_stderr_line_with_paths_redacted(item, monkeypatch):
+    from wb import events
+
+    cfg, personas, _ = item
+    assert tool(cfg, personas, "wb_wait", ids="9") == ("wb: no state of item 9: <path>", True)
+    log, path = state.home(cfg) / events.FILE, state.item_dir(cfg, "7") / "state.json"
+
+    def bad_event_then_remove():
+        log.parent.mkdir(parents=True, exist_ok=True)
+        with open(log, "ab") as f:
+            f.write(b"{bad json\n")
+        path.unlink()
+
+    _fake_wait_clock(monkeypatch, {1: [bad_event_then_remove]})
+    assert tool(cfg, personas, "wb_wait", ids="7", seconds="10") == ("wb: no state of item 7: <path>", True)
+
+
+@pytest.mark.parametrize("mode", ["missing", "corrupt"])
+def test_wb_wait_exit_2_redacts_a_whole_state_path_with_a_space(tmp_path, monkeypatch, mode):
+    from wb_fakes import make_cfg
+
+    cfg, personas = make_cfg(tmp_path)
+    cfg["state"]["home"] = str(tmp_path / "state dir" / "a b")
+    st = state.new("7")
+    st.update(stage="build", status="running")
+    state.save(cfg, st)
+    path = state.item_dir(cfg, "7") / "state.json"
+    act = path.unlink if mode == "missing" else (lambda: path.write_text("{not json", encoding="utf-8"))
+    _fake_wait_clock(monkeypatch, {1: [act]})
+    text, is_error = tool(cfg, personas, "wb_wait", ids="7", seconds="10")
+    want = ("wb: no state of item 7: <path>" if mode == "missing"
+            else "wb: cannot read state of item 7 <path>: Expecting property name enclosed in double quotes:")
+    assert is_error and text.startswith(want) and "dir" not in text and "b/7" not in text
+
+
+def test_wb_wait_redaction_keeps_a_sibling_of_the_state_home_out_of_the_home_match(tmp_path):
+    cfg = {"state": {"home": str(tmp_path / "state dir")}}
+    text = f"wb: x {tmp_path}/state dir/7/state.json and {tmp_path}/state dirx/y"
+    assert mcp._redact_state_home(text, cfg) == f"wb: x <path> and {tmp_path}/state dirx/y"

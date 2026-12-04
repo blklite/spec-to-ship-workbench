@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import subprocess
 from pathlib import Path
 
@@ -132,6 +133,15 @@ def test_a_base_that_is_not_a_commit_id_is_a_usage_error(setup, base):
         reference.items(setup["ref"])
 
 
+@pytest.mark.parametrize("item_id", ["abc", "180-x", "77ab"])
+def test_an_id_that_gives_no_scratch_name_is_a_usage_error(setup, item_id):
+    """the clone folder is reference-<id>-<suffix>, a name of wb scratch sweep."""
+    (setup["item"] / "item.toml").write_text(f'id = "{item_id}"\nstep = "spec-check"\nbase = "0123456"\n',
+                                             encoding="utf-8")
+    with pytest.raises(UsageError, match="id must be digits"):
+        reference.items(setup["ref"])
+
+
 def test_the_command_prints_1_row_for_each_item(setup, capsys):
     code = reference.main(["--runner", "fake-ref", "--item", "77"], cfg=setup["cfg"], ref_dir=setup["ref"],
                           repo=setup["repo"])
@@ -159,3 +169,27 @@ def test_row_source_is_relative_with_portable_separators(tmp_path, monkeypatch):
     assert not Path(source).is_absolute()
     assert "\\" not in source
 
+
+def test_row_separators(tmp_path, monkeypatch):
+    """row separates int/float token counts; None stays '-' and non-numbers use str()."""
+    monkeypatch.setattr(reference, "ROOT", tmp_path)
+    base = {"start": "2026-01-01", "runner": "fake", "model": "fake-model", "status": "OK",
+            "run_folder": str(tmp_path / "runs" / "sample")}
+    line = reference.row("77", {**base, "input_tokens": 597114, "output_tokens": 3694,
+                                "cache_read_tokens": 0, "cache_write_tokens": 0})
+    assert [c.strip() for c in line.strip("|").split("|")][6] == "597,114/3,694/0/0"
+    mixed = reference.row("77", {**base, "input_tokens": 1234567, "output_tokens": None,
+                                 "cache_read_tokens": "n/a", "cache_write_tokens": True})
+    assert [c.strip() for c in mixed.strip("|").split("|")][6] == "1,234,567/-/n/a/True"
+
+
+@pytest.mark.parametrize("item", sorted(p.name for p in (ROOT / "reference").iterdir() if p.is_dir()))
+def test_reference_spec_line_breaks(item):
+    text = (ROOT / "reference" / item / "spec.md").read_text(encoding="utf-8")
+    lines = text.splitlines()
+    for index, line in enumerate(lines):
+        assert len(re.findall(r"(?:^| )\d+\. \*\*", line)) <= 1, line
+        if line.startswith("## "):
+            assert index > 0 and lines[index - 1] == "", line
+        assert len(re.findall(r"(?:^| )- ", line)) <= 1, line
+    assert "<!--" not in text

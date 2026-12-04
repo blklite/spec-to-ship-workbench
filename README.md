@@ -4,7 +4,7 @@ A spec goes in, checked work comes out.
 
 The workbench is a process for running software work with coding agents: you write a short spec, agents build and check it, and you give as little input as the risk allows. This repo holds the rules, the roles, the example personas, the prompts and a cost script. It does not depend on 1 model vendor: a role names a capability, and the configuration maps it to a runner.
 
-**Status: v0.2.** v0.1a gave the process, the roles and personas, the prompts and `cost/cost.py`. v0.2 adds the parts that run them. The runner core is here: `python -m runner.step` runs 1 step on 3 adapters, Claude Code, Codex and opencode, or on a fake runner, with the same result form for each ([runner/README.md](runner/README.md)); `python -m runner.reference` runs your own reference items on a new runner ([reference/README.md](reference/README.md)). The stage machine is here: `python -m wb` runs stages 2 to 5 of an item through the runner core, with a local-file tracker and the stops of the process ([wb/README.md](wb/README.md)). The host part of the stage machine is here: the detached run, the push and the secret guard ([wb/README.md](wb/README.md)). `wb pages` writes read-only HTML pages of the state, `wb record` keeps the records of an item (its pull request, its checks and its merge), `wb deliver` runs the chain after `ready` with no model, and `wb notify` sends the event lines to the owner's phone. The `wb` MCP server is here, and the Claude Code plugin: 4 slash commands over that server ([plugin/README.md](plugin/README.md)). The sandbox pattern and its probe are here ([process/sandbox.md](process/sandbox.md)). A tracker adapter for Azure DevOps comes next. With no host, a session runs the stages by hand from [process/stages.md](process/stages.md).
+**Status: v0.1b in progress.** v0.1a gave the process, the roles and personas, the prompts and `cost/cost.py`. The runner core is here: `python -m runner.step` runs 1 step on Claude Code, Codex or a fake runner, with the same result form for each ([runner/README.md](runner/README.md)). Part 1 of the stage machine is here: `python -m wb` runs stages 2 to 5 of an item through the runner core, with a local-file tracker and the stops of the process ([wb/README.md](wb/README.md)). The sandbox pattern and its probe are here ([process/sandbox.md](process/sandbox.md)). The Claude Code plugin is here: 6 slash commands over the `wb` MCP server, and the server is here too ([plugin/README.md](plugin/README.md)). The host part of the stage machine is here: the detached run, the push and the secret guard ([wb/README.md](wb/README.md)). A tracker adapter for Azure DevOps comes next. With no host, a session runs the stages by hand from [process/stages.md](process/stages.md).
 
 ## The 6 stages
 
@@ -31,17 +31,15 @@ The **main session** is the session that writes the specs, answers the spec chec
 | [personas/](personas/) | 7 example personas and the rubric matrix ([personas/rubrics.md](personas/rubrics.md)) |
 | [prompts/](prompts/) | Plain Markdown prompts for any runner, each with a fixed last line |
 | [config/](config/) | Example configuration: the owner, the sizes and limits, the High tier actions, the role-to-persona map |
-| [wb/](wb/) | The stage machine: `python -m wb` runs stages 2 to 5 of an item and stops at the 4 cases; the pages, the records, `deliver`, `notify` and the MCP server ([wb/README.md](wb/README.md)) |
-| [plugin/](plugin/) | The Claude Code plugin: 4 slash commands (`intake`, `status`, `answer`, `run-next`) over the `wb` MCP server ([plugin/README.md](plugin/README.md)) |
+| [wb/](wb/) | The stage machine: `python -m wb` runs stages 2 to 5 of an item and stops at the 4 cases ([wb/README.md](wb/README.md)) |
+| [plugin/](plugin/) | The Claude Code plugin: 6 slash commands (`intake`, `status`, `answer`, `rework`, `run-next`, `wait`) over the `wb` MCP server ([plugin/README.md](plugin/README.md)) |
 | [.claude-plugin/marketplace.json](.claude-plugin/marketplace.json) | The marketplace file that lists the plugin, for `/plugin marketplace add` |
-| [runner/](runner/) | The runner core: `run_step`, the Claude Code, Codex and opencode adapters and a fake one ([runner/README.md](runner/README.md)) |
-| [reference/](reference/) | Reference items, to compare runners on the same input: none ship; add your own ([reference/README.md](reference/README.md)) |
+| [runner/](runner/) | The runner core: `run_step` and the Claude, Codex and fake adapters ([runner/README.md](runner/README.md)) |
 | [cost/](cost/) | `cost.py`: the cost of an item from its transcripts ([cost/README.md](cost/README.md)) |
-| [scripts/](scripts/) | `secret-scan.sh`: the scan for secrets and private names; `secret-scan.sh --message <file>` scans 1 text, such as a merge message; `wrap-step.sh`: the wrap of a Claude step on a host |
+| [scripts/](scripts/) | `secret-scan.sh`: the scan for secrets and private names; `secret-scan.sh --message <file>` scans 1 text, such as a merge message |
 | [scripts/sandbox-probe.sh](scripts/sandbox-probe.sh) | The probe that a wrapper passes before its first step (Linux) |
-| [docs/](docs/) | The tracker setup checklist, the spec format, the rule map, the prompt cache |
+| [docs/](docs/) | The tracker setup checklist, the spec format, the rule map |
 | [specs/](specs/) | Your specs, 1 file for each item |
-| [tests/](tests/) | The pytest suite: `python -m pytest` |
 
 ## Getting started
 

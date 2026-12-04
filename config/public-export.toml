@@ -1,0 +1,201 @@
+# The rules of scripts/public_export.py (docs/public-export.md): how the public tree is made from a
+# commit of this repo. A rule that would name a private word goes in the private file, never here.
+#
+# Kinds, applied in this order: [[exclude]], [[clear]], [[replace]], [[version]]; the private file's
+# [[exclude]] and [[replace]] rules run after the public rules of the same kind. Then [[scan]] reads the
+# result. A glob: `*` stays inside 1 folder, `**` crosses folders, a folder covers what is under it.
+# A replace rule runs on each line, or with multiline = true on the whole text (re.M).
+
+[export]
+private_file = "~/.config/workbench/public-private.toml"
+test_seconds = 1800
+
+# --- private-only files -------------------------------------------------------
+
+# the reference items are completed items of the owner's own work
+[[exclude]]
+glob = "reference/*/**"
+
+# the tests of the reference items stay; each check of a named item holds only when its folder exists,
+# and a test over a list of items loops over the folders that exist, so the copy with no item stays green
+[[replace]]
+glob = "tests/test_reference_items.py"
+regex = '>= (\{"\d+"(?:, "\d+")*\})$'
+replacement = '>= {n for n in \1 if (REF / n).is_dir()}'
+
+[[replace]]
+glob = "tests/test_reference_items.py"
+regex = '^    assert (.*\bREF / "(\d+)".*)$'
+replacement = '    assert not (REF / "\2").is_dir() or \1'
+
+[[replace]]
+glob = "tests/test_runner_reference.py"
+regex = '^@pytest\.mark\.parametrize\("item", \["\d+"(?:, "\d+")*\]\)$'
+replacement = '@pytest.mark.parametrize("item", sorted(p.name for p in (ROOT / "reference").iterdir() if p.is_dir()))'
+
+# the recorded runs of the reference items: the table keeps its header rows only
+[[replace]]
+glob = "reference/results.md"
+regex = '^\| \d{4}-\d\d-\d\d \|.*\n'
+replacement = ""
+multiline = true
+
+# the commits of the owner's history: the list keeps its header
+[[clear]]
+glob = "scripts/known-message-hits.txt"
+keep_header = true
+
+# --- tracker and ruling refs out of comments, docstrings and texts --------------
+# Order matters: test values first, a group in brackets, then "of <ref>", then a ref that starts a text.
+
+# the done line of a merge names the tracker: the test value is built at run time, so no rule removes it
+[[replace]]
+glob = "tests/**"
+regex = '"DONE: due ADO #(\d+)"'
+replacement = '"DONE: due ADO #" "\1"'
+
+# the waits of a push list their item numbers in brackets: the test value is split, so no rule removes it
+[[replace]]
+glob = "tests/test_wb_notify.py"
+regex = '"Waiting for you: (\d+) \(#'
+replacement = '"Waiting for you: \1 (#" "'
+
+# the gate changes that a docstring names and the pins of its test take the same neutral form, a
+# number with no tracker name and no #, so the test keeps each pin
+[[replace]]
+glob = "wb/spec_checks.py"
+regex = '\bADO #(\d+)'
+replacement = 'gate changes \1'
+
+[[replace]]
+glob = "wb/spec_checks.py"
+regex = '(?<=\d), #(\d+)'
+replacement = ', \1'
+
+[[replace]]
+glob = "tests/test_wb_spec_checks.py"
+regex = '"#(\d+)"'
+replacement = '"\1"'
+
+# a group in brackets that starts with a ref: the whole group goes
+[[replace]]
+glob = "**"
+regex = ' ?\((?:ADO (?:item )?#|[Ii]tem #|#|Q)\d+[a-z]?\b[^()\n]*\)'
+replacement = ""
+
+# "the review of <ref>": the ref goes, with a ruling right after it
+[[replace]]
+glob = "**"
+regex = ' of (?:ADO (?:item )?|[Ii]tem )#\d+[a-z]?(?:, round \d+)?(?:, Q\d+ A)?'
+replacement = ""
+
+# a docstring that is only a ref and its acceptance criteria keeps the criteria
+[[replace]]
+glob = "**"
+regex = '"""(?:ADO (?:item )?|[Ii]tem )#\d+[a-z]?, (AC \d+(?:(?:,| and| to) (?:AC )?\d+)*)\."""'
+replacement = '"""The checks of \1."""'
+
+# a ref that ends a list in brackets: the ref and its comma go
+[[replace]]
+glob = "**"
+regex = ', ADO (?:item )?#\d+[a-z]?(?:, #\d+[a-z]?)*(?=\))'
+replacement = ""
+
+# a ref with its acceptance criteria or round, and its colon
+[[replace]]
+glob = "**"
+regex = '(?:ADO (?:item )?|[Ii]tem )#\d+[a-z]?(?:,? (?:AC \d+(?:(?:,| and| to) (?:AC )?\d+)*|rework(?: round)? \d+|\(rework(?: \d+)?\)))*(?:, #\d+[a-z]?)*(?::|,)? ?'
+replacement = ""
+
+# an item ref with no number, and its acceptance criteria
+[[replace]]
+glob = "**"
+regex = 'ADO item AC \d+(?:(?:,| and| to) (?:AC )?\d+)*:? ?'
+replacement = ""
+
+# a bare ref of 3 or more digits after "of", or at the start of a comment (a test value is shorter)
+[[replace]]
+glob = "**"
+regex = ' of #\d{3,}[a-z]?\b'
+replacement = ""
+
+[[replace]]
+glob = "**"
+regex = '(?<=[#-] )#\d{3,}[a-z]?: '
+replacement = ""
+
+# a ruling ref that ends a list in brackets
+[[replace]]
+glob = "**"
+regex = ', Q\d+ A(?=\))'
+replacement = ""
+
+# a ruling ref that starts a text
+[[replace]]
+glob = "**"
+regex = '\bQ\d+ A(?: and Q\d+ A)?(?::|,)? ?'
+replacement = ""
+
+# --- private address ranges in test values: the documentation range of RFC 5737 instead ---
+
+[[replace]]
+glob = "tests/**"
+regex = '(^|[^\d.])10\.\d{1,3}\.\d{1,3}\.(\d{1,3})(?![\d.])'
+replacement = '\g<1>192.0.2.\g<2>'
+
+# --- version fields -------------------------------------------------------------
+
+[[version]]
+file = "pyproject.toml"
+regex = '^version = "[^"]*"'
+replacement = 'version = "{version}"'
+
+[[version]]
+file = "plugin/.claude-plugin/plugin.json"
+regex = '^  "version": "[^"]*"'
+replacement = '  "version": "{version}"'
+
+[[version]]
+file = "wb/mcp.py"
+regex = '"serverInfo": \{"name": NAME, "version": "[^"]*"\}'
+replacement = '"serverInfo": {"name": NAME, "version": "{version}"}'
+
+# the test that pins the version of the plugin
+[[version]]
+file = "tests/test_plugin.py"
+regex = '\["version"\] == "[^"]*"'
+replacement = '["version"] == "{version}"'
+
+# --- the scan of the result -----------------------------------------------------
+# secret-scan.sh covers emails, tailnet hosts and the range 100.64/10; these rows add the tracker
+# and ruling refs and the private IPv4 ranges. No row may match its own text in this file.
+# An address may end a sentence (a period, a comma, a bracket, a quote or the line end follows it);
+# a longer dotted number such as a version is no hit.
+
+[[scan]]
+class = "tracker-ref"
+regex = 'ADO (?:item )?#\d'
+
+[[scan]]
+class = "tracker-ref"
+regex = '\b[Ii]tem #\d'
+
+[[scan]]
+class = "tracker-ref"
+regex = '\(#\d'
+
+[[scan]]
+class = "ruling-ref"
+regex = '\bQ\d+ A\b'
+
+[[scan]]
+class = "private-ip"
+regex = '(?:^|[^\d.])10\.\d{1,3}\.\d{1,3}\.\d{1,3}(?!\.?\d)'
+
+[[scan]]
+class = "private-ip"
+regex = '(?:^|[^\d.])172\.(?:1[6-9]|2\d|3[01])\.\d{1,3}\.\d{1,3}(?!\.?\d)'
+
+[[scan]]
+class = "private-ip"
+regex = '(?:^|[^\d.])192\.168\.\d{1,3}\.\d{1,3}(?!\.?\d)'

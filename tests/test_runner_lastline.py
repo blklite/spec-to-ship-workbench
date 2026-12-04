@@ -1,4 +1,4 @@
-"""The fixed last line is read from the prompt file and matched in full."""
+"""the fixed last line is read from the prompt file and matched in full."""
 
 from __future__ import annotations
 

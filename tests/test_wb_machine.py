@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 import shutil
 import subprocess
@@ -13,7 +14,7 @@ import pytest
 import runner_fakes
 
 from runner import UsageError
-from wb import machine, state, tracker
+from wb import ado, events, machine, state, third, tracker
 from wb.cli import main
 from wb_fakes import GOOD_SPEC_TEXT, HEAD, make_cfg, start
 
@@ -21,7 +22,8 @@ GO = "Notes.\n\nSPEC-CHECK 7: GO"
 QUESTIONS = "Notes.\n\nSPEC-CHECK 7: QUESTIONS - 2 questions"
 READY = "Built.\n\nBUILD: READY " + HEAD
 CLOSE = "Review.\n\nREVIEW: CLOSE"
-REWORK = "Review.\n\nREVIEW: REWORK - 2 blocking"
+REWORK = ("Review.\n\n[Critical] Certain a.py:1 - data loss (blocking)\n"
+          "[High] Likely b.py:2 - a wrong field (blocking)\n\nREVIEW: REWORK - 2 blocking")
 CR_CLEAN = "No findings.\n\nCODE-REVIEW: 0 findings (0 critical, 0 high, 0 medium, 0 low)"
 DONE = "Repaired.\n\nREWORK: DONE"
 
@@ -48,7 +50,7 @@ def test_go_build_ready_review_close_is_ready(item):
     cfg, personas, r = item
     st = run((cfg, personas, happy(r)))
     assert (st["stage"], st["status"]) == ("delivery", "ready")
-    assert r.roles() == ["spec-checker", "builder", "reviewer", "second-reviewer"]
+    assert r.roles() == ["spec-checker", "builder", "second-reviewer", "reviewer"]
     assert [s["runner"] for s in st["steps"]] == [f"fake-{x}" for x in r.roles()]  # from the role map
     assert [s["status"] for s in st["steps"]] == ["OK"] * 4
     assert st["rounds_used"] == 0 and st["not_verified"] == []
@@ -79,25 +81,50 @@ def test_review_rework_goes_to_rework_and_done_counts_1_round(item):
     happy(r.add("reviewer", REWORK, CLOSE).add("rework", DONE))
     st = run(item)
     assert (st["stage"], st["status"]) == ("delivery", "ready")
-    assert r.roles() == ["spec-checker", "builder", "reviewer", "second-reviewer", "rework",
-                         "reviewer", "second-reviewer"]
+    assert r.roles() == ["spec-checker", "builder", "second-reviewer", "reviewer", "rework",
+                         "second-reviewer", "reviewer"]
     assert st["rounds_used"] == 1
 
 
+def test_rework_then_run_next_runs_1_round(item, tmp_path, capsys):
+    """after `wb rework`, run-next runs the rework step with the new answer, then the review."""
+    cfg, personas, r = item
+    assert run((cfg, personas, happy(r)))["status"] == "ready"
+    answer = tmp_path / "findings.md"
+    answer.write_text("Repair the Medium finding.\n", encoding="utf-8")
+    assert main(["rework", "7", "--file", str(answer), "--by", "main"], cfg=cfg, personas=personas) == 0
+    happy(r.add("rework", DONE))
+    st = run(item)
+    assert r.roles()[4:] == ["rework", "second-reviewer", "reviewer"]
+    stored = state.item_dir(cfg, "7") / "answers" / "001.md"
+    assert st["answers"] == [str(stored)]
+    prompt = (Path(st["steps"][4]["run_folder"]) / "prompt.md").read_text(encoding="utf-8")
+    assert f"\n- Owner answer: {stored}\n" in prompt
+    assert (st["stage"], st["status"], st["rounds_used"]) == ("delivery", "ready", 1)
+
+
 def test_second_review_high_findings_are_blocking(item):
+    """a High of the second review blocks when the reviewer verifies it as a graded blocking line."""
     _, _, r = item
-    happy(r.add("second-reviewer", "CODE-REVIEW: 3 findings (0 critical, 1 high, 2 medium, 0 low)", CR_CLEAN))
-    r.add("rework", DONE)
+    r.add("second-reviewer", "CODE-REVIEW: 3 findings (0 critical, 1 high, 2 medium, 0 low)", CR_CLEAN)
+    r.add("reviewer", "1. Certain [High] a.py:1 - the field is wrong\n2. Likely [Medium] b.py:2 - x\n"
+                      "3. Likely [Medium] c.py:3 - y\n[High] Certain a.py:1 - a wrong field (blocking)\n"
+                      "SECOND-REVIEW: 3 findings (1 certain, 2 likely, 0 unlikely, 0 contrived, 0 not verified)\n"
+                      "REVIEW: REWORK - 1 blocking", CLOSE)
+    happy(r.add("rework", DONE))
     st = run(item)
     assert st["status"] == "ready"
-    assert r.roles()[4:] == ["rework", "reviewer", "second-reviewer"]
+    assert r.roles()[4:] == ["rework", "second-reviewer", "reviewer"]
 
 
 def test_second_review_medium_and_low_findings_do_not_block(item):
     _, _, r = item
-    happy(r.add("second-reviewer", "CODE-REVIEW: 3 findings (0 critical, 0 high, 2 medium, 1 low)"))
-    st = run(item)
-    assert st["status"] == "ready" and r.roles()[-1] == "second-reviewer"
+    r.add("second-reviewer", "CODE-REVIEW: 3 findings (0 critical, 0 high, 2 medium, 1 low)")
+    r.add("reviewer", "1. Likely [Medium] a.py:1 - x\n2. Likely [Medium] b.py:2 - y\n3. Certain [Low] c.py:3 - z\n"
+                      "SECOND-REVIEW: 3 findings (1 certain, 2 likely, 0 unlikely, 0 contrived, 0 not verified)\n"
+                      "REVIEW: CLOSE")
+    st = run((*item[:2], happy(r)))
+    assert st["status"] == "ready" and "rework" not in r.roles() and r.roles()[-1] == "reviewer"
 
 
 def test_rework_blocked_waits(item):
@@ -113,8 +140,8 @@ def test_the_round_limit_waits_with_case_4(item):
     happy(r.add("reviewer", REWORK).add("rework", DONE))
     st = run(item)
     assert st["limits"]["rounds"] == 2
-    assert r.roles() == ["spec-checker", "builder"] + ["reviewer", "second-reviewer", "rework"] * 2 + [
-        "reviewer", "second-reviewer"]
+    assert r.roles() == ["spec-checker", "builder"] + ["second-reviewer", "reviewer", "rework"] * 2 + [
+        "second-reviewer", "reviewer"]
     assert (st["stage"], st["status"], st["question"]["case"], st["rounds_used"]) == ("rework", "waiting", 4, 2)
 
 
@@ -148,7 +175,7 @@ def test_rework_with_0_blocking_is_not_a_pass(item):
     _, _, r = item
     happy(r.add("reviewer", "REVIEW: REWORK - 0 blocking"))
     st = run(item)
-    assert st["status"] == "waiting" and r.roles()[2:] == ["reviewer", "reviewer"]
+    assert st["status"] == "waiting" and r.roles()[2:] == ["second-reviewer", "reviewer", "reviewer"]
 
 
 def test_second_reviewer_unavailable_is_not_verified_and_does_not_stop(item):
@@ -156,8 +183,8 @@ def test_second_reviewer_unavailable_is_not_verified_and_does_not_stop(item):
     cfg["runners"]["fake-second-reviewer"]["command"] = "no-such-cli-for-the-workbench"
     st = run((cfg, item[1], happy(r)))
     assert st["status"] == "ready"
-    assert r.roles() == ["spec-checker", "builder", "reviewer", "second-reviewer"]  # no second try
-    assert st["steps"][-1]["status"] == "UNAVAILABLE" and st["steps"][-1]["outcome"] is None
+    assert r.roles() == ["spec-checker", "builder", "second-reviewer", "reviewer"]  # no second try
+    assert st["steps"][2]["status"] == "UNAVAILABLE" and st["steps"][2]["outcome"] is None
     assert len(st["not_verified"]) == 1 and "second review did not run" in st["not_verified"][0]
 
 
@@ -658,3 +685,431 @@ def test_the_note_of_a_refused_token_delete_is_added_once(item, monkeypatch):
     machine.note_review_token(st, 3)
     machine.note_review_token(st, 3)
     assert len([x for x in st["not_verified"] if x.startswith("step 3: the review token")]) == 1, st["not_verified"]
+
+
+# --- the builder trial is open, full or stopped ---
+
+def trial_setup(tmp_path, cap=10):
+    """A config whose builder has the small runner fake-small, and a cap of cap items (None: no cap)."""
+    from wb_fakes import make_cfg
+
+    cfg, personas = make_cfg(tmp_path)
+    cfg["runners"]["fake-small"] = dict(cfg["runners"]["fake-builder"])
+    personas["roles"]["builder"]["small_runner"] = "fake-small"
+    if cap is not None:
+        personas["roles"]["builder"]["small_runner_items"] = cap
+    return cfg, personas
+
+
+def put(cfg, item_id, runner="fake-small", rounds=0, limit=2, size="Small", tier="Low", running=False, **fields):
+    """A state with 1 builder step on runner (None: no build yet); running: the build is the open step."""
+    st = state.new(item_id)
+    st.update(size=size, tier=tier, stage="build", rounds_used=rounds,
+              limits={"usd": 40.0, "hours": 2.0, "rounds": limit}, **fields)
+    if runner is not None:
+        step = {"n": 1, "stage": "build", "role": "builder", "runner": runner, "run_folder": "x"}
+        st.update(open_step=step) if running else st["steps"].append(step)
+    state.save(cfg, st)
+    return st
+
+
+def test_trial_is_open_with_9_other_items_and_full_with_10(tmp_path):
+    cfg, personas = trial_setup(tmp_path)
+    for k in range(9):
+        put(cfg, f"t{k}")
+    put(cfg, "o1", runner="fake-builder")  # built on the role runner: not a trial item
+    put(cfg, "new", runner=None)
+    assert machine.trial(cfg, personas, "new") == "open"
+    put(cfg, "t9", running=True)  # a running build counts
+    assert machine.trial(cfg, personas, "new") == "full"
+
+
+def test_trial_does_not_count_this_item(tmp_path):
+    cfg, personas = trial_setup(tmp_path)
+    for k in range(10):
+        put(cfg, f"t{k}")
+    assert machine.trial(cfg, personas, "t0") == "open"
+    assert machine.trial(cfg, personas, "other") == "full"
+
+
+def test_trial_stops_at_4_rework_rounds_over_its_items(tmp_path):
+    cfg, personas = trial_setup(tmp_path)
+    put(cfg, "t1", rounds=1, limit=5)
+    put(cfg, "t2", rounds=1, limit=5)
+    put(cfg, "t3", rounds=1, limit=5)
+    put(cfg, "o1", runner="fake-builder", rounds=3, limit=5)  # not a trial item
+    assert machine.trial(cfg, personas, "new") == "open"
+    put(cfg, "t3", rounds=2, limit=5)
+    assert machine.trial(cfg, personas, "new") == "stopped"
+    assert machine.trial(cfg, personas, "t3") == "stopped"  # this item counts in the stop
+
+
+def test_trial_stops_when_1_item_uses_all_its_rework_rounds(tmp_path):
+    cfg, personas = trial_setup(tmp_path)
+    put(cfg, "t1", rounds=0, limit=0)  # a limit of 0 never stops the trial
+    put(cfg, "t2", rounds=1, limit=2)
+    assert machine.trial(cfg, personas, "new") == "open"
+    put(cfg, "t2", rounds=2, limit=2)
+    assert machine.trial(cfg, personas, "new") == "stopped"
+
+
+def test_trial_full_and_stopped_is_stopped(tmp_path):
+    cfg, personas = trial_setup(tmp_path, cap=2)
+    put(cfg, "t1", rounds=2, limit=2)
+    put(cfg, "t2")
+    assert machine.trial(cfg, personas, "new") == "stopped"
+
+
+def test_trial_with_no_cap_is_always_open(tmp_path):
+    cfg, personas = trial_setup(tmp_path, cap=None)
+    for k in range(3):
+        put(cfg, f"t{k}", rounds=2, limit=2)
+    assert machine.trial(cfg, personas, "new") == "open"
+
+
+def test_trial_skips_an_unreadable_state(tmp_path):
+    cfg, personas = trial_setup(tmp_path, cap=1)
+    (state.home(cfg) / "bad").mkdir(parents=True)
+    (state.home(cfg) / "bad" / "state.json").write_text("{not json", encoding="utf-8")
+    (state.home(cfg) / "empty").mkdir()
+    assert machine.trial(cfg, personas, "new") == "open"
+    put(cfg, "t1")
+    assert machine.trial(cfg, personas, "new") == "full"
+
+
+def test_trial_stop_names_its_rule(tmp_path):
+    cfg, personas = trial_setup(tmp_path)
+    assert machine.trial_stop([put(cfg, "t1", rounds=2, limit=2)]) == "item t1 used all its rework rounds"
+    assert machine.trial_stop([put(cfg, f"t{k}", rounds=1, limit=5) for k in range(4)]) == (
+        "4 or more rework rounds over the trial items")
+    assert machine.trial_stop([]) is None
+
+
+# --- the builder step of a Small item of a trial tier goes to small_runner ---
+
+def small_item(tmp_path, monkeypatch, tier="Low", size="Small"):
+    """An item after intake whose builder has the small runner fake-small (the builder's reply script); the steps
+    of fake-small take the replies of the builder."""
+    text = (GOOD_SPEC_TEXT.replace("**Tier:** Medium", f"**Tier:** {tier}")
+            .replace("**Size:** Small", f"**Size:** {size}"))
+    cfg, personas, r = start(tmp_path, monkeypatch, spec_text=text)
+    cfg["runners"]["fake-small"] = dict(cfg["runners"]["fake-builder"])
+    personas["roles"]["builder"].update(small_runner="fake-small", small_runner_items=10)
+    step = machine.run_step
+    monkeypatch.setattr(machine, "run_step", lambda folder, prompt, timeout, runner, out, *, cfg=None: step(
+        folder, prompt, timeout, "fake-builder" if runner == "fake-small" else runner, out, cfg=cfg))
+    return cfg, personas, r
+
+
+@pytest.mark.parametrize("tier", ["Low", "Medium"])
+def test_small_builder_a_small_item_of_a_trial_tier_builds_on_the_small_runner(tmp_path, monkeypatch, tier):
+    cfg, personas, r = small_item(tmp_path, monkeypatch, tier)
+    st = run((cfg, personas, happy(r)))
+    assert (st["stage"], st["status"]) == ("delivery", "ready")
+    assert [(s["role"], s["runner"]) for s in st["steps"]] == [
+        ("spec-checker", "fake-spec-checker"), ("builder", "fake-small"),
+        *([("second-reviewer", "fake-second-reviewer")] if tier == "Medium" else []), ("reviewer", "fake-reviewer")]
+
+
+def test_small_builder_a_medium_size_item_builds_on_the_role_runner(tmp_path, monkeypatch):
+    cfg, personas, r = small_item(tmp_path, monkeypatch, size="Medium")
+    st = run((cfg, personas, happy(r)))
+    assert [s["runner"] for s in st["steps"] if s["role"] == "builder"] == ["fake-builder"]
+
+
+def test_small_builder_only_the_builder_of_a_small_trial_tier_item(tmp_path):
+    cfg, personas = trial_setup(tmp_path)
+    st = put(cfg, "7", runner=None)
+    assert machine.builder_runner(cfg, personas, st, "builder") == "fake-small"
+    for role in ("rework", "reviewer", "second-reviewer", "spec-checker"):
+        assert machine.builder_runner(cfg, personas, st, role) == f"fake-{role}"
+    for fields in ({"tier": "High"}, {"size": "Medium"}, {"tier": None}):
+        assert machine.builder_runner(cfg, personas, put(cfg, "8", runner=None, **fields), "builder") == "fake-builder"
+
+
+def test_small_builder_the_rework_of_a_trial_item_stays_on_the_role_runner(tmp_path, monkeypatch):
+    cfg, personas, r = small_item(tmp_path, monkeypatch)
+    st = run((cfg, personas, happy(r.add("reviewer", REWORK, CLOSE).add("rework", DONE))))
+    assert [(s["role"], s["runner"]) for s in st["steps"]][1:] == [
+        ("builder", "fake-small"), ("reviewer", "fake-reviewer"), ("rework", "fake-rework"),
+        ("reviewer", "fake-reviewer")]
+
+
+def test_small_builder_no_new_item_while_the_trial_is_full_or_stopped(tmp_path):
+    cfg, personas = trial_setup(tmp_path, cap=1)
+    st = put(cfg, "7", runner=None)
+    put(cfg, "t1")
+    assert machine.builder_runner(cfg, personas, st, "builder") == "fake-builder"  # full
+    personas["roles"]["builder"]["small_runner_items"] = 2
+    assert machine.builder_runner(cfg, personas, st, "builder") == "fake-small"
+    put(cfg, "t1", rounds=2, limit=2)
+    assert machine.builder_runner(cfg, personas, st, "builder") == "fake-builder"  # stopped
+
+
+def test_small_builder_with_no_small_runner_uses_the_role_map(tmp_path):
+    cfg, personas = trial_setup(tmp_path)
+    del personas["roles"]["builder"]["small_runner"]
+    assert machine.builder_runner(cfg, personas, put(cfg, "7", runner=None), "builder") == "fake-builder"
+
+
+def test_trial_a_retried_build_keeps_the_small_runner_when_full_or_stopped(tmp_path):
+    cfg, personas = trial_setup(tmp_path, cap=1)
+    st = put(cfg, "7")
+    put(cfg, "t1", rounds=2, limit=2)
+    assert machine.trial(cfg, personas, "7") == "stopped"
+    assert machine.builder_runner(cfg, personas, st, "builder") == "fake-small"
+    assert machine.builder_runner(cfg, personas, put(cfg, "8", running=True), "builder") == "fake-small"
+
+
+def test_small_builder_an_item_first_built_on_the_role_runner_stays_there(tmp_path):
+    cfg, personas = trial_setup(tmp_path)
+    st = put(cfg, "7", runner="fake-builder")
+    assert machine.trial(cfg, personas, "7") == "open"
+    assert machine.builder_runner(cfg, personas, st, "builder") == "fake-builder"
+
+
+def test_small_builder_a_guard_only_on_the_small_runner_scans(tmp_path, monkeypatch):
+    cfg, personas, r = small_item(tmp_path, monkeypatch)
+    cfg["runners"]["fake-small"]["guard"] = True  # the role runner fake-builder has no guard
+    scans = []
+    monkeypatch.setattr(machine, "guard_stop", lambda cfg, st, what, extra=(): scans.append(what) or (
+        "Before the builder step, a hit." if what == "the builder step" else None))
+    st = run((cfg, personas, happy(r)))
+    assert scans == ["the builder step"]
+    assert (st["stage"], st["status"]) == ("build", "waiting")
+    assert st["question"]["text"] == "Before the builder step, a hit."
+    assert r.roles() == ["spec-checker"]
+
+
+# --- 1 runner choice for each step, and 1 admission at a time ---
+
+def test_small_builder_the_guard_check_and_the_step_use_1_runner_choice(tmp_path, monkeypatch):
+    """The trial fills between the guard check and the step: the step still runs on the runner that the guard
+    check saw, so a guard on the role runner is never skipped."""
+    cfg, personas, r = small_item(tmp_path, monkeypatch)
+    cfg["runners"]["fake-builder"]["guard"] = True  # the small runner fake-small has no guard
+    answers = iter(["open"])
+    monkeypatch.setattr(machine, "trial", lambda cfg, personas, item_id: next(answers, "full"))
+    scans = []
+    monkeypatch.setattr(machine, "guard_stop", lambda cfg, st, what, extra=(): scans.append(what) and None)
+    st = run((cfg, personas, happy(r)))
+    assert [s["runner"] for s in st["steps"] if s["role"] == "builder"] == ["fake-small"]
+    assert [w for w in scans if w.endswith(" step")] == [  # the push has its own scan
+        f"the {s['role']} step" for s in st["steps"] if cfg["runners"][s["runner"]].get("guard")]
+
+
+def trial_locked(cfg) -> bool:
+    """A second open of trial.flock with no wait: a held lock refuses it."""
+    fd = os.open(state.home(cfg) / machine.TRIAL_LOCK, os.O_RDWR)
+    try:
+        state.lock_fd(fd, wait=False)
+        state.unlock_fd(fd)
+        return False
+    except OSError:
+        return True
+    finally:
+        os.close(fd)
+
+
+def test_trial_the_lock_is_held_at_the_save_of_the_open_step_and_free_in_the_step(tmp_path, monkeypatch):
+    cfg, personas, r = small_item(tmp_path, monkeypatch)
+    held, save, step = {}, state.save, machine.run_step
+
+    def probe(cfg, st):
+        if (st.get("open_step") or {}).get("role") == "builder":
+            held.setdefault("save", trial_locked(cfg))
+        save(cfg, st)
+
+    def in_step(folder, prompt, timeout, runner, out, *, cfg=None):
+        if runner == "fake-small":
+            held["step"] = trial_locked(cfg)
+        return step(folder, prompt, timeout, runner, out, cfg=cfg)
+
+    monkeypatch.setattr(state, "save", probe)
+    monkeypatch.setattr(machine, "run_step", in_step)
+    st = run((cfg, personas, happy(r)))
+    assert held == {"save": True, "step": False}  # the step runs with no lock: other items are not held up
+    assert [s["runner"] for s in st["steps"] if s["role"] == "builder"] == ["fake-small"]
+
+
+class Opened(Exception):
+    """The fake step of the race test: it ends run-next right after the save of the open step."""
+
+
+def test_trial_2_first_builds_at_cap_minus_1_give_1_trial_item(tmp_path, monkeypatch):
+    import threading
+
+    from wb import intake
+    from wb_fakes import make_work_tree
+
+    cfg, personas, _ = start(tmp_path, monkeypatch, "a", spec_text=GOOD_SPEC_TEXT)
+    make_work_tree(cfg, "b")
+    assert intake.intake(cfg, str(tmp_path / "spec.md"), "b") == []
+    cfg["runners"]["fake-small"] = dict(cfg["runners"]["fake-builder"])
+    personas["roles"]["builder"].update(small_runner="fake-small", small_runner_items=2)
+    put(cfg, "t1")  # 1 trial item: 1 place is left
+    for item_id in ("a", "b"):
+        st = state.load(cfg, item_id)
+        st["stage"] = "build"
+        state.save(cfg, st)
+    checked, both = [], threading.Event()
+    real = machine.trial
+
+    def trial(cfg, personas, item_id):  # the hook between the trial check and the save of the open step
+        answer = real(cfg, personas, item_id)
+        checked.append(item_id)
+        if len(checked) >= 2:
+            both.set()
+        both.wait(1)  # with no lock the other item checks now; with the lock it waits for this save
+        return answer
+
+    runners = {}
+
+    def step(folder, prompt, timeout, runner, out, *, cfg=None):
+        runners[Path(folder).name] = runner
+        raise Opened
+
+    monkeypatch.setattr(machine, "trial", trial)
+    monkeypatch.setattr(machine, "run_step", step)
+    errors = []
+
+    def go(item_id):
+        try:
+            machine.run_next(cfg, personas, item_id)
+        except Opened:
+            pass
+        except BaseException as e:  # noqa: BLE001 - the test thread reports it
+            errors.append(e)
+
+    threads = [threading.Thread(target=go, args=(item_id,)) for item_id in ("a", "b")]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(30)
+    assert errors == []
+    assert sorted(runners.values()) == ["fake-builder", "fake-small"]
+    assert sorted(state.load(cfg, i)["open_step"]["runner"] for i in ("a", "b")) == ["fake-builder", "fake-small"]
+    assert (state.home(cfg) / machine.TRIAL_LOCK).is_file()  # the file stays
+
+
+# --- Low tier runs the second reviewer when the spec asks ---
+
+def _low_spec(checks: str) -> str:
+    return (GOOD_SPEC_TEXT.replace("**Tier:** Medium", "**Tier:** Low")
+            .replace("The tests and the review.", checks))
+
+
+def test_low_tier_runs_second_review_when_spec_asks(tmp_path, monkeypatch):
+    cfg, personas, r = start(tmp_path, monkeypatch, spec_text=_low_spec("The tests and the review. Codex second review."))
+    happy(r)
+    st = machine.run_next(cfg, personas, "7")
+    assert st["status"] == "ready"
+    assert r.roles() == ["spec-checker", "builder", "second-reviewer", "reviewer"]
+
+
+def test_low_tier_with_cancelled_ask_runs_only_reviewer(tmp_path, monkeypatch):
+    cfg, personas, r = start(tmp_path, monkeypatch, spec_text=_low_spec("Codex second review: not used."))
+    happy(r)
+    st = machine.run_next(cfg, personas, "7")
+    assert st["status"] == "ready"
+    assert r.roles() == ["spec-checker", "builder", "reviewer"]
+
+
+def test_low_tier_missing_spec_runs_only_reviewer_and_writes_note_once_per_round(tmp_path, monkeypatch):
+    """Rework round 1: the NOTE marker names the step under review (the build or the rework), so each review round
+    notes a missing spec once."""
+    cfg, personas, r = start(tmp_path, monkeypatch, spec_text=_low_spec("Codex second review."))
+    Path(state.load(cfg, "7")["spec"]["path"]).unlink()
+    happy(r.add("reviewer", REWORK, CLOSE).add("rework", DONE))
+    st = machine.run_next(cfg, personas, "7")
+    assert st["status"] == "ready"
+    assert r.roles() == ["spec-checker", "builder", "reviewer", "rework", "reviewer"]
+    log = state.item_dir(cfg, "7") / "run.log"
+    assert log.is_file()
+    notes = [line for line in log.read_text(encoding="utf-8").splitlines() if line.startswith("NOTE:")]
+    assert len(notes) == 2 and all("cannot read spec" in n for n in notes)
+    assert notes[0].startswith("NOTE: item 7 step 2: ") and notes[1].startswith("NOTE: item 7 step 4: ")
+
+
+def test_low_tier_none_spec_path_runs_only_reviewer_and_writes_note_once(tmp_path, monkeypatch):
+    cfg, _, _ = start(tmp_path, monkeypatch, spec_text=_low_spec("Codex second review."))
+    st = state.load(cfg, "7")
+    st["stage"] = "review"
+    st["spec"]["path"] = None
+    assert machine.roles_of(st, cfg) == ("reviewer",)
+    assert machine.roles_of(st, cfg) == ("reviewer",)
+    log = state.item_dir(cfg, "7") / "run.log"
+    notes = [line for line in log.read_text(encoding="utf-8").splitlines() if line.startswith("NOTE:")]
+    assert len(notes) == 1 and "cannot read spec" in notes[0]
+
+
+@pytest.mark.parametrize("tier", ["Medium", "High"])
+def test_medium_and_high_do_not_read_spec_in_roles_of(tmp_path, monkeypatch, tier):
+    cfg, _, _ = start(tmp_path, monkeypatch, spec_text=GOOD_SPEC_TEXT.replace("**Tier:** Medium", f"**Tier:** {tier}"))
+    st = state.load(cfg, "7")
+    Path(st["spec"]["path"]).unlink()
+    st["stage"] = "review"
+    assert machine.roles_of(st, cfg) == ("second-reviewer", "reviewer")
+    assert not (state.item_dir(cfg, "7") / "run.log").exists()
+
+
+@pytest.mark.parametrize("change", ["unlink", "edit"])
+def test_low_tier_spec_change_after_reviewer_finishes_does_not_wedge(tmp_path, monkeypatch, change):
+    """If the spec vanishes or stops asking after reviewer already completed in review_pass, run_next finishes cleanly."""
+    cfg, personas, r = start(tmp_path, monkeypatch, spec_text=_low_spec("Codex second review."))
+    st = state.load(cfg, "7")
+    st.update(stage="review", status="running", review_pass={"reviewer": 0})
+    state.save(cfg, st)
+    spec_path = Path(st["spec"]["path"])
+    if change == "unlink":
+        spec_path.unlink()
+    else:
+        spec_path.write_text(_low_spec("Unit tests only."), encoding="utf-8")
+    st = machine.run_next(cfg, personas, "7")
+    assert (st["stage"], st["status"], st["review_pass"]) == ("delivery", "ready", {})
+    assert r.roles() == []
+
+
+@pytest.mark.parametrize("change", ["unlink", "edit"])
+def test_low_tier_spec_change_after_reviewer_finishes_publishes_ready_once(tmp_path, monkeypatch, change):
+    """the ready of the path with no review role left is published once: 1 ready event with
+    the tier, 1 ADO sync of ready and 1 start of the third review."""
+    cfg, personas, r = start(tmp_path, monkeypatch, spec_text=_low_spec("Codex second review."))
+    happy(r)
+    st = state.load(cfg, "7")
+    st.update(stage="review", status="running", review_pass={"reviewer": 0})
+    state.save(cfg, st)
+    spec_path = Path(st["spec"]["path"])
+    if change == "unlink":
+        spec_path.unlink()
+    else:
+        spec_path.write_text(_low_spec("Unit tests only."), encoding="utf-8")
+    syncs, thirds = [], []
+
+    def on_disk(item_id):  # the state.json of the item at the moment of the call
+        saved = state.load(cfg, item_id)
+        return saved["stage"], saved["status"]
+
+    monkeypatch.setattr(ado, "sync", lambda cfg_, item_id, transition: syncs.append(
+        (item_id, transition, on_disk(item_id))) or "")
+    monkeypatch.setattr(third, "start", lambda cfg_, st_: thirds.append((st_["id"], on_disk(st_["id"]))))
+    st = machine.run_next(cfg, personas, "7")
+    assert (st["stage"], st["status"]) == ("delivery", "ready")
+    lines = (state.home(cfg) / events.FILE).read_text(encoding="utf-8").splitlines()
+    ready = [e for e in map(json.loads, lines) if e["kind"] == "ready"]
+    assert [(e["item"], e["tier"]) for e in ready] == [("7", "Low")]
+    # the publication reads a saved ready: state.json says delivery / ready when ado.sync and third.start run
+    assert syncs == [("7", "ready", ("delivery", "ready"))] and thirds == [("7", ("delivery", "ready"))]
+    assert r.roles() == []
+
+
+def test_low_tier_spec_change_after_blocking_reviewer_goes_to_rework(tmp_path, monkeypatch):
+    cfg, personas, r = start(tmp_path, monkeypatch, spec_text=_low_spec("Codex second review."))
+    st = state.load(cfg, "7")
+    st.update(stage="review", status="running", review_pass={"reviewer": 2}, retried=True)
+    state.save(cfg, st)
+    Path(st["spec"]["path"]).unlink()
+    happy(r.add("rework", "bad line", DONE))
+    st = machine.run_next(cfg, personas, "7")
+    assert (st["stage"], st["status"], st["rounds_used"]) == ("delivery", "ready", 1)
+    assert r.roles() == ["rework", "rework", "reviewer"]

@@ -2,9 +2,10 @@
 repository of `origin`, over https, then 1 pull request through the REST API.
 
 The token comes from the file `config:delivery.push_token_file` (an absolute
-path, mode 0600 on POSIX). It goes only to the git push (in the environment of
-that git process) and to the API calls: never into the environment, the
-command line or the prompt of a step, and never into an error text.
+path, mode 0600 on POSIX). It goes only to the git push, `ls-remote` and the
+clone (in the environment of that git process) and to the API calls: never into
+the environment, the command line or the prompt of a step, never into the git
+config of a work folder, and never into an error text.
 """
 
 from __future__ import annotations
@@ -74,11 +75,11 @@ def api(method: str, url: str, token: str, body: dict | None = None):
         return json.loads(r.read() or b"null")
 
 
-def _access(cfg: dict, st: dict):
-    """(owner, repository, token, the environment of a git call that signs in with the token, clean) of the
-    recorded origin; clean gives the end of an error text, with no token."""
-    token = read_token(cfg)
-    secrets = [token, base64.b64encode(f"x-access-token:{token}".encode()).decode()]
+def git_env(cfg: dict, *, token: str | None = None):
+    """(the environment of a git call that signs in with the push token, clean);
+    clean gives the end of an error text, with no token."""
+    token = token or read_token(cfg)  # an empty token signs in as no one: read the file, as for None
+    secrets = (token, base64.b64encode(f"x-access-token:{token}".encode()).decode())
 
     def clean(text) -> str:
         text = str(text)
@@ -86,14 +87,25 @@ def _access(cfg: dict, st: dict):
             text = text.replace(s, "***")
         return " ".join(text.split())[-400:]
 
+    env = {**os.environ, "GIT_TERMINAL_PROMPT": "0", "GIT_CONFIG_COUNT": "2",
+           # no stored credential of the host: only this header signs in
+           "GIT_CONFIG_KEY_0": "credential.helper", "GIT_CONFIG_VALUE_0": "",
+           # scoped to the GitHub prefix: a helper that inherits this environment (an LFS filter) sends the
+           # header to no other host
+           "GIT_CONFIG_KEY_1": f"http.{GITHUB}/.extraHeader",
+           "GIT_CONFIG_VALUE_1": f"Authorization: Basic {secrets[1]}"}
+    return env, clean
+
+
+def _access(cfg: dict, st: dict):
+    """(owner, repository, token, the environment of a git call that signs in with the token, clean) of the
+    recorded origin; clean gives the end of an error text, with no token."""
+    token = read_token(cfg)
+    env, clean = git_env(cfg, token=token)
     url = (st.get("remote") or {}).get("url")  # the origin of before the first step, never of now
     if not url:
         raise PushError("no origin URL is recorded for the item")
     owner, name = repo(st["work"]["folder"], url)
-    env = {**os.environ, "GIT_TERMINAL_PROMPT": "0", "GIT_CONFIG_COUNT": "2",
-           # no stored credential of the host: only this header signs in
-           "GIT_CONFIG_KEY_0": "credential.helper", "GIT_CONFIG_VALUE_0": "",
-           "GIT_CONFIG_KEY_1": "http.extraHeader", "GIT_CONFIG_VALUE_1": f"Authorization: Basic {secrets[1]}"}
     return owner, name, token, env, clean
 
 

@@ -1,10 +1,10 @@
 # Role: second reviewer
 
-**Duty:** the code review of the item by a model of a second model family, at Medium and High tier, in each review round beside the `reviewer` ([checks-by-tier.md](../process/checks-by-tier.md)).
+**Duty:** the code review of the item by a model of a second model family, at Medium and High tier, in each review round before the `reviewer`, which verifies its findings ([checks-by-tier.md](../process/checks-by-tier.md)).
 
 **Input:** the branch and its base, in the work folder of the item. Prompt: [prompts/code-review.md](../prompts/code-review.md).
 
-**Does:** reviews the diff of the branch against its base, read-only, and gives each finding a severity of the triage scale with a file:line cite ([process/triage.md](../process/triage.md)). Its Critical and High findings are blocking, as the reviewer's are.
+**Does:** reviews the diff of the branch against its base, read-only, and gives each finding a severity of the triage scale and a probability grade (Certain, Likely, Unlikely or Contrived) with a file:line cite ([process/triage.md](../process/triage.md)). Its findings block only as the reviewer verifies and grades them.
 
 **Never:** edits, commits or pushes.
 

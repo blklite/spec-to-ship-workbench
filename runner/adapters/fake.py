@@ -4,6 +4,7 @@ so that the time limit, the exit code and the kill take the real path.
 Runner table: adapter = "fake", model, script (the reply script; a relative
 path is relative to the repo root), command (optional: the program that runs
 the replay script; default the Python that runs the step).
+The final text is the report too: the step writes it to reply.txt, as for claude.
 """
 
 from __future__ import annotations
@@ -55,6 +56,7 @@ def parse(stdout: str, table: dict) -> Reply:
     tokens = {k: counters.get(k) for k in TOKENS}
     text = data.get("final_text")
     reply = Reply(final_text=text if isinstance(text, str) else None, tokens=tokens)
+    reply.report = text if isinstance(text, str) else ""
     if any(v is not None for v in tokens.values()):  # no counter at all: no usage, no dollars
         n = {k: count(tokens[k]) for k in TOKENS}
         reply.calls = [{"model": data.get("model") or table["model"], "in": n["input"],

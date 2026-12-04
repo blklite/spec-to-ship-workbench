@@ -1,4 +1,4 @@
-"""The echo prompt of the real run of each adapter.
+"""the echo prompt of the real run of each adapter.
 
 The real runs (a claude runner on Haiku and the codex runner, on Windows) are a
 step of the main session, not of this suite: they call a paid model. This file
@@ -26,7 +26,7 @@ def test_echo_prompt_runs_on_the_fake_runner(tmp_path):
 
 
 def test_echo_prompt_asks_for_a_plain_last_line():
-    """The plain last line comes before the last-line sentence."""
+    """The checks of AC 3."""
     text = ECHO.read_text(encoding="utf-8")
     assert 0 <= text.find("Write the last line as plain text, not inside a code block.") < text.find(
         "The last line of your reply is exactly")

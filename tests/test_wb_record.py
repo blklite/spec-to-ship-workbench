@@ -129,7 +129,7 @@ def test_status_adds_the_records_line_only_with_records(cfg, capsys):
     after = capsys.readouterr().out.splitlines()
     assert after == before + ["  records: pr=42"]
     assert main(["status"], cfg=cfg, personas={"roles": {}}) == 0
-    assert capsys.readouterr().out.splitlines() == [before[0]]  # the line of each item stays
+    assert capsys.readouterr().out.splitlines()[:2] == [before[0], "usage:"]  # the line of each item stays
 
 
 def test_the_records_line_names_each_record():
@@ -180,7 +180,7 @@ def test_a_good_gate_and_2_gates_keep_2_entries(cfg, capsys):
     assert record(cfg, *with_option(GATE, "--reviewer", "REWORK"), "--second", SECOND, "--second-seconds", "61.5") == 0
     first, second = records(cfg)["gates"]
     assert is_utc(first.pop("time")) and is_utc(second.pop("time"))
-    assert first == {"head": SHA, "host": {"passed": 1676, "failed": 0},
+    assert first == {"head": SHA, "host": {"passed": 1676, "failed": 0}, "result": "pass",
                      "review": {"findings": 3, "critical": 0, "high": 1, "medium": 1, "low": 1},
                      "reviewer": "CLOSE", "mutants": {"killed": 7, "total": 8}, "second": None}
     assert second["reviewer"] == "REWORK"
@@ -240,10 +240,11 @@ def test_a_missing_gate_option_is_usage(cfg, capsys, missing):
 def test_a_merge_record_and_a_new_one_replaces_it(cfg, capsys):
     assert record(cfg, "merge", "--sha", SHA, "--by", "owner") == 0
     merge = records(cfg)["merge"]
-    assert is_utc(merge.pop("time")) and merge == {"sha": SHA, "by": "owner"}
+    assert is_utc(merge.pop("time")) and merge == {"sha": SHA, "by": "owner", "done": "owner: a part id"}
     assert record(cfg, "merge", "--sha", "f" * 40, "--time", "2026-02-28T23:59:59Z", "--by", "main") == 0
-    assert capsys.readouterr().out.splitlines()[-1] == "WB: RECORD OK r1 merge"
-    assert records(cfg)["merge"] == {"sha": "f" * 40, "time": "2026-02-28T23:59:59Z", "by": "main"}
+    assert capsys.readouterr().out.splitlines()[-2:] == ["WB: RECORD OK r1 merge", "DONE: owner (a part id)"]
+    assert records(cfg)["merge"] == {"sha": "f" * 40, "time": "2026-02-28T23:59:59Z", "by": "main",
+                                     "done": "owner: a part id"}
 
 
 @pytest.mark.parametrize("sha", [SHA.upper(), SHA[:20].upper() + SHA[20:]])
@@ -278,3 +279,136 @@ def test_a_follow_up_and_a_known_one_changes_nothing(cfg, capsys):
 @pytest.mark.parametrize("item", ["../6", "-6", "", "6/7", "a" * 65, "6 7"])
 def test_a_bad_follow_up_is_usage(cfg, capsys, item):
     usage(cfg, capsys, "follow-up", "--item", item)
+
+
+# the live steps after a merge
+
+
+def merged(cfg) -> None:
+    assert record(cfg, "merge", "--sha", SHA, "--by", "main") == 0
+
+
+def state_of(cfg) -> str:
+    from wb import phase
+
+    return phase.phase(cfg, state.load(cfg, "r1"), [])["state"]
+
+
+def test_live_open_and_done(cfg, capsys):
+    merged(cfg)
+    assert state_of(cfg) == "merged"  # a merge with no steps
+    assert record(cfg, "live", "--open", "run  the\tdeploy") == 0
+    assert capsys.readouterr().out.splitlines()[-1] == "WB: RECORD OK r1 live"
+    [step] = records(cfg)["live"]
+    assert step["text"] == "run the deploy" and step["done"] is None and is_utc(step["time"])
+    assert set(step) == {"text", "time", "done"}
+    assert state_of(cfg) == "deploy blocked"
+    assert record(cfg, "live", "--done", "run the deploy") == 0
+    [step] = records(cfg)["live"]
+    assert is_utc(step["done"])
+    assert state_of(cfg) == "merged"
+
+
+def test_live_done_closes_only_the_first_open_step_of_its_text(cfg):
+    merged(cfg)
+    for text in ("a", "b", "a"):
+        assert record(cfg, "live", "--open", text) == 0
+    assert record(cfg, "live", "--done", "a") == 0
+    assert [x["done"] is None for x in records(cfg)["live"]] == [False, True, True]
+    assert state_of(cfg) == "deploy blocked"
+    assert record(cfg, "live", "--done", "a") == 0 and record(cfg, "live", "--done", "b") == 0
+    assert state_of(cfg) == "merged"
+
+
+def test_live_done_with_no_open_step_refuses_and_changes_nothing(cfg, capsys):
+    assert record(cfg, "live", "--open", "a") == 0
+    assert record(cfg, "live", "--done", "a") == 0
+    before = state_bytes(cfg)
+    capsys.readouterr()
+    assert record(cfg, "live", "--done", "a") == 1
+    assert capsys.readouterr().out.splitlines()[-1] == "WB: RECORD REFUSE r1 - no open live step 'a'"
+    assert record(cfg, "live", "--done", "b") == 1
+    assert state_bytes(cfg) == before
+
+
+def test_live_refuses_a_live_run(cfg, capsys):
+    lock = run.lock_path(cfg, "r1")
+    lock.write_text(json.dumps({"pid": os.getpid(), "token": run.start_token(os.getpid())}), encoding="utf-8")
+    before = state_bytes(cfg)
+    assert record(cfg, "live", "--open", "x") == 1
+    assert capsys.readouterr().out.splitlines()[-1] == f"WB: RECORD REFUSE r1 - a run is going (pid {os.getpid()})"
+    assert state_bytes(cfg) == before
+
+
+@pytest.mark.parametrize("args", [["live"], ["live", "--open", "a", "--done", "a"], ["live", "--open", " "],
+                                  ["live", "--open", "x" * 201], ["live", "--open"], ["live", "--done", ""]])
+def test_live_needs_exactly_1_of_open_and_done_with_a_text(cfg, capsys, args):
+    usage(cfg, capsys, *args)
+
+
+# escaped defects
+
+
+def _merged_item(cfg, item_id: str) -> None:
+    st = state.new(item_id)
+    st.update(stage="delivery", status="ready", limits={"usd": 100.0, "hours": 4.0, "rounds": 2},
+              records={"merge": {"sha": SHA, "time": "2026-11-20T00:00:00Z", "by": "main"}})
+    state.save(cfg, st)
+
+
+def _events(cfg) -> list[dict]:
+    from wb import events
+
+    path = state.home(cfg) / events.FILE
+    return [json.loads(x) for x in path.read_text(encoding="utf-8").splitlines()] if path.exists() else []
+
+
+def test_defect_records_entry_and_event_and_appends(cfg, capsys):
+    _merged_item(cfg, "7")
+    assert record(cfg, "defect", "--source", "7", "--note", "  missed   null\tcheck  ") == 0
+    assert capsys.readouterr().out.splitlines()[-1] == "WB: RECORD OK r1 defect"
+    assert record(cfg, "defect", "--source", "7", "--note", "second bug") == 0
+    defs = records(cfg)["defects"]
+    assert len(defs) == 2
+    assert all(is_utc(d["time"]) and set(d) == {"source", "note", "time"} for d in defs)
+    assert [(d["source"], d["note"]) for d in defs] == [("7", "missed null check"), ("7", "second bug")]
+    evs = _events(cfg)
+    assert [(e["kind"], e["item"], e["source"], e["note"]) for e in evs] == [
+        ("escaped_defect", "r1", "7", "missed null check"),
+        ("escaped_defect", "r1", "7", "second bug"),
+    ]
+
+
+def test_defect_accepts_200_char_note_and_same_item_source(cfg, capsys):
+    merged(cfg)
+    assert record(cfg, "defect", "--source", "r1", "--note", "x" * 200) == 0
+    assert records(cfg)["defects"] == [{"source": "r1", "note": "x" * 200, "time": records(cfg)["defects"][0]["time"]}]
+
+
+@pytest.mark.parametrize("args", [
+    ["defect", "--source", "nope", "--note", "x"],
+    ["defect", "--source", "u1", "--note", "x"],
+    ["defect", "--source", "../7", "--note", "x"],
+    ["defect", "--source", "7", "--note", ""],
+    ["defect", "--source", "7", "--note", "   "],
+    ["defect", "--source", "7", "--note", "x" * 201],
+    ["defect", "--source", "7"],
+    ["defect", "--note", "x"],
+])
+def test_defect_usage_errors_write_nothing(cfg, capsys, args):
+    _merged_item(cfg, "7")
+    unmerged = state.new("u1")
+    unmerged.update(stage="delivery", status="ready", limits={"usd": 100.0, "hours": 4.0, "rounds": 2})
+    state.save(cfg, unmerged)
+    usage(cfg, capsys, *args)
+    assert _events(cfg) == []
+
+
+def test_defect_refuses_a_live_run(cfg, capsys):
+    _merged_item(cfg, "7")
+    lock = run.lock_path(cfg, "r1")
+    lock.write_text(json.dumps({"pid": os.getpid(), "token": run.start_token(os.getpid())}), encoding="utf-8")
+    before = state_bytes(cfg)
+    assert record(cfg, "defect", "--source", "7", "--note", "x") == 1
+    assert capsys.readouterr().out.splitlines()[-1] == f"WB: RECORD REFUSE r1 - a run is going (pid {os.getpid()})"
+    assert state_bytes(cfg) == before and _events(cfg) == []

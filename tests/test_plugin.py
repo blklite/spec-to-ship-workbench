@@ -1,4 +1,4 @@
-"""The Claude Code plugin over the wb MCP server. The tests read the
+"""the Claude Code plugin over the wb MCP server. The tests read the
 plugin files; none starts ssh or reaches a host."""
 
 from __future__ import annotations
@@ -12,7 +12,7 @@ from conftest import ROOT
 
 PLUGIN = ROOT / "plugin"
 MARKETPLACE = ROOT / ".claude-plugin" / "marketplace.json"
-COMMANDS = ("intake", "status", "answer", "run-next")
+COMMANDS = ("intake", "status", "answer", "rework", "run-next", "wait")
 
 
 def load(path):
@@ -62,7 +62,9 @@ TOOLS = {
     "intake": ["wb_intake"],
     "status": ["wb_status"],
     "answer": ["wb_status", "wb_answer"],
+    "rework": ["wb_status", "wb_rework"],
     "run-next": ["wb_run_next"],
+    "wait": ["wb_wait"],
 }
 # the plugin form of an MCP tool name; the form is not verified (spec AC 2, AC 4)
 TOOL_NAME = re.compile(r"mcp__plugin_workbench_workbench__(wb_[a-z_]+)")
@@ -127,6 +129,20 @@ def test_the_commands_call_their_tools_and_stop_where_the_spec_says():
     assert "`wb_run_next`" in body("run-next")
     run_next = body("run-next").lower()
     assert "stop" in run_next and re.search(r"do not wait.*do not poll", run_next, re.S)
+    # the words unchanged, 1 line, and no run
+    rework = body("rework")
+    assert "`wb_rework`" in rework and "do not shorten or change the words" in rework
+    assert "1 line" in rework and "Do not start the run" in rework and "wb_run_next" not in rework
+
+
+def test_the_intake_names_the_claim_steps():
+    """intake.md names the claim steps before declaring a new ruling number."""
+    text = body("intake")
+    low = text.lower()
+    assert "`plan_page_read`" in text and "`plan_page_write`" in text
+    assert "counter" in low and "next number" in low
+    assert "digest" in low and "read again" in low
+    assert "writes nothing to the wiki" in low
 
 
 @pytest.mark.parametrize("name", COMMANDS)
@@ -189,3 +205,20 @@ def test_the_root_readme_names_the_plugin_in_the_status_and_the_table():
 def test_the_root_readme_links_to_the_plugin_resolve():
     for target in ("plugin/", "plugin/README.md", ".claude-plugin/marketplace.json"):
         assert f"]({target})" in root_readme() and (ROOT / target).exists(), target
+
+
+# /workbench:wait command and version 0.2.0
+
+def test_wait_command_has_exact_text_and_version_is_0_2_0():
+    assert front_matter("wait") == {
+        "description": "Wait until one of the items changes state",
+        "argument-hint": "<item id> [<item id> ...]",
+        "allowed-tools": "mcp__plugin_workbench_workbench__wb_wait",
+    }
+    assert body("wait").strip() == (
+        "Call the tool `wb_wait` once with the ids $ARGUMENTS."
+        " Report its line in 1 line, then stop. Do not call another tool."
+    )
+    assert not re.search(r"approv|merge", command("wait"), re.I)
+    assert load(PLUGIN / ".claude-plugin" / "plugin.json")["version"] == "0.3.0"
+

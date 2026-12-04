@@ -1,0 +1,15 @@
+# The base config of the fixture exports of tests/test_public_export.py: 1 scan row for an invented
+# ref form, and the version field of the fixture's pyproject.toml. Each test adds its own rules.
+
+[[scan]]
+class = "ticket"
+regex = 'TICK-\d'
+
+[[version]]
+file = "pyproject.toml"
+regex = '^version = "[^"]*"'
+replacement = 'version = "{version}"'
+
+# the secret scan that the fixture repo holds for the script
+[[exclude]]
+glob = "scripts"

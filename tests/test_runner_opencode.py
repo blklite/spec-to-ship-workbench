@@ -1,4 +1,4 @@
-"""The opencode adapter runs `opencode run --format
+"""the opencode adapter runs `opencode run --format
 json` on 1 local OpenAI-compatible provider, with only the permissions that the
 runner table states, and reads the final text and the token counts from the
 JSON events.
@@ -126,7 +126,7 @@ def test_a_bad_table_is_a_usage_error(work, bad, match):
 
 
 @pytest.mark.parametrize("url", ["http://localhost:11434/v1", "https://model-host.example/v1",
-                                 "http://10.0.0.5:8080/v1"])
+                                 "http://192.0.2.5:8080/v1"])
 def test_a_good_base_url(url):
     opencode.validate("x", table(base_url=url))
 

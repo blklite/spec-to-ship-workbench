@@ -30,6 +30,10 @@ GENERIC = {
     "github-token": "gh" + "p_" + "A" * 36,
     "anthropic-key": "sk-" + "ant-" + "x" * 24,
     "openrouter-key": "sk-" + "or-v1-" + "a" * 40,
+    "openai-key": "sk-" + "proj-" + "A" * 24,
+    "google-key": "AI" + "za" + "K" * 35,
+    "google-token": "ya" + "29." + "T" * 24,
+    "google-secret": "GOC" + "SPX-" + "S" * 12,
     "ado-token": "q" * 52,
 }
 
@@ -231,6 +235,36 @@ def test_systemd_allow_rule_has_a_boundary_and_keeps_a_word_in_front(bash, tmp_p
     assert "WORKTREE:b.txt:1 private:person" in out
 
 
+def test_scp_git_remotes_are_allowed(bash, tmp_path):
+    repo = make_repo(tmp_path)
+    (repo / "remotes.env").write_text(
+        "REMOTE=git" + "@" + "github.com:acct/repo.git\n"
+        "url = git" + "@" + "gitlab.com:acct/repo.git\n"
+        "'git" + "@" + "github.com:a/b.git' refused\n"
+    )
+    rc, out, err = scan(bash, repo)
+    assert (rc, out) == (0, ""), err
+
+
+def test_git_remote_allow_rule_keeps_real_addresses_and_words(bash, tmp_path):
+    repo = make_repo(tmp_path)
+    # a real address at the same host, with and without the colon
+    (repo / "a.txt").write_text("joe" + "@" + "github.com: hello\n")
+    (repo / "c.txt").write_text("legit" + "@" + "github.com:x\n")
+    # a real address on the same line as a remote is still found
+    (repo / "d.txt").write_text(
+        "git" + "@" + "github.com:a/b.git plant.person" + "@" + "mail-host.net\n"
+    )
+    # a private word after the remote is still found
+    (repo / "b.txt").write_text("git" + "@" + "github.com:" + PRIVATE["person"] + "/r.git\n")
+    rc, out, _ = scan(bash, repo, denylist_file(tmp_path))
+    assert rc == 1
+    assert "WORKTREE:a.txt:1 email" in out
+    assert "WORKTREE:c.txt:1 email" in out
+    assert "WORKTREE:d.txt:1 email" in out
+    assert "WORKTREE:b.txt:1 private:person" in out
+
+
 def test_denylist_tab_separator_and_bad_line(bash, tmp_path):
     repo = make_repo(tmp_path)
     (repo / "x.txt").write_text(PRIVATE["host"] + "\n")
@@ -291,6 +325,34 @@ def test_tailscale_ip_keeps_to_the_cgnat_range(bash, tmp_path):
     lines = set(out.splitlines())
     assert {"WORKTREE:in.txt:1 tailscale-ip", "WORKTREE:in.txt:2 tailscale-ip"} <= lines
     assert not [x for x in lines if x.startswith("WORKTREE:out.txt")], lines
+
+
+def test_the_cgnat_range_with_its_prefix_is_allowed(bash, tmp_path):
+    repo = make_repo(tmp_path)
+    rng = "100" + ".64.0.0/10"
+    (repo / "unit.conf").write_text(
+        "IPAddressAllow=localhost " + rng + "\n"
+        "allow " + rng + ".\n"
+        + rng + "\n"
+    )
+    rc, out, err = scan(bash, repo)
+    assert (rc, out) == (0, ""), err
+
+
+def test_the_cgnat_allow_rule_keeps_host_addresses(bash, tmp_path):
+    repo = make_repo(tmp_path)
+    lines = [
+        "100" + ".64.0.1",                                # a host, no prefix
+        "100" + ".64.0.0",                                # the range without /10
+        "100" + ".64.0.0/100",                            # not the /10 prefix
+        "100" + ".64.0.0/10 " + "100" + ".101.7.9",       # a host after the range
+    ]
+    (repo / "a.txt").write_text("\n".join(lines) + "\n")
+    rc, out, _ = scan(bash, repo)
+    assert rc == 1
+    got = set(out.splitlines())
+    for n in (1, 2, 3, 4):
+        assert f"WORKTREE:a.txt:{n} tailscale-ip" in got, (n, got)
 
 
 # --- the message of an annotated tag ------------------------------------------
@@ -698,3 +760,228 @@ def test_the_headers_of_a_change_under_home_are_clean(bash, tmp_path):
         text += f"diff --git a/{path} b/{path}\n--- a/{path}\n+++ b/{path}\n"
     rc, out, err = _no_repo_scan(bash, tmp_path, text)
     assert (rc, out) == (0, ""), err
+
+
+def test_agent_home_path_is_allowed_and_other_users_are_not(bash, tmp_path):
+    repo = make_repo(tmp_path)
+    home = "/home/" + "owner"
+    (repo / "ok.service").write_text(f"WIKI_ROOT={home}/example-project/wiki\nReadWritePaths={home}/.local/state/x {home}\n")
+    rc, out, err = scan(bash, repo)
+    assert (rc, out) == (0, ""), err
+    (repo / "bad1.txt").write_text("path /home/" + "other/x\n")
+    (repo / "bad2.txt").write_text("path " + home + "2/x and x" + home + "/y\n")
+    rc, out, _ = scan(bash, repo)
+    assert rc == 1
+    assert "WORKTREE:bad1.txt:1 user-path" in out
+    assert "WORKTREE:bad2.txt:1 user-path" in out
+    assert "ok.service" not in out
+
+
+# --- the OpenAI and Google key forms ---------------------------------
+
+OPENAI = [
+    "sk-" + "Ab3d" * 8,                  # the bare form, 32 characters: the floor of {32,}
+    "sk-" + "proj-" + "Ab_-" * 5,        # 20 characters: the floor of {20,}
+    "sk-" + "svcacct-" + "Cd_-" * 5,
+    "sk-" + "admin-" + "Ef_-" * 5,
+]
+
+
+@pytest.mark.parametrize("value", OPENAI, ids=["bare", "proj", "svcacct", "admin"])
+def test_openai_key_forms_hit(bash, tmp_path, value):
+    rc, out, err = _no_repo_scan(bash, tmp_path, f"key {value}\n")
+    assert (rc, out) == (1, "MESSAGE:1 openai-key\n"), err
+    assert value not in out + err
+
+
+@pytest.mark.parametrize("value", OPENAI, ids=["bare", "proj", "svcacct", "admin"])
+def test_openai_key_at_the_start_of_a_line_hits(bash, tmp_path, value):
+    # the ^ branch of the left boundary: a key alone on its line (a pasted key, a heredoc)
+    rc, out, err = _no_repo_scan(bash, tmp_path, f"{value}\n")
+    assert (rc, out) == (1, "MESSAGE:1 openai-key\n"), err
+    assert value not in out + err
+
+
+GOOGLE = [
+    ("AI" + "za" + "x" * 35, "google-key"),
+    ("ya" + "29." + "b" * 20, "google-token"),
+    ("1/" + "/" + "c" * 20, "google-token"),
+    ("GOC" + "SPX-" + "d" * 10, "google-secret"),
+]
+
+
+@pytest.mark.parametrize("value,cls", GOOGLE, ids=["AIza", "ya29", "1//", "GOCSPX"])
+def test_google_forms_hit(bash, tmp_path, value, cls):
+    rc, out, err = _no_repo_scan(bash, tmp_path, f"key {value}\n")
+    assert (rc, out) == (1, f"MESSAGE:1 {cls}\n"), err
+    assert value not in out + err
+
+
+ORDINARY = [
+    "ta" + "sk-" + "a" * 40,
+    "ta" + "sk-" + "admin-" + "a" * 20,
+    "ta" + "sk-" + "proj-" + "a" * 20,
+    "ta" + "sk-" + "svcacct-" + "a" * 20,
+    "sk-" + "a" * 31,
+    "sk-" + "proj-" + "a" * 19,
+    "sk-" + "svcacct-" + "a" * 19,
+    "sk-" + "admin-" + "a" * 19,
+    "sk-" + "learn",
+    "AI" + "za" + "a" * 34,
+    "ya" + "29." + "a" * 19,
+    "GOC" + "SPX-" + "a" * 9,
+    "v1/" + "/abc",
+    "http:/" + "/x",
+]
+
+
+@pytest.mark.parametrize("text", ORDINARY)
+def test_ordinary_text_is_clean(bash, tmp_path, text):
+    rc, out, err = _no_repo_scan(bash, tmp_path, f"see {text} here\n")
+    assert (rc, out) == (0, ""), err
+
+
+# a 1// token has a left boundary, so a double slash in a URL or a path does not hit
+URL_FORMS = [
+    "http:/" + "/example.invalid:8081/" + "/static_assets_folder_v2",
+    "/api/v1/" + "/users_and_groups_list",
+]
+
+
+@pytest.mark.parametrize("text", URL_FORMS, ids=["port", "path"])
+def test_a_double_slash_in_a_url_is_clean(bash, tmp_path, text):
+    rc, out, err = _no_repo_scan(bash, tmp_path, f"see {text} here\n")
+    assert (rc, out) == (0, ""), err
+
+
+@pytest.mark.parametrize("left", ["/", ":", ".", "-", "_", "v"], ids=["slash", "colon", "dot", "dash", "underscore", "letter"])
+def test_each_left_boundary_character_keeps_a_double_slash_clean(bash, tmp_path, left):
+    # each character of [^A-Za-z0-9_/:.-] right before 1// keeps the text clean
+    text = "path" + left + "1/" + "/" + "c" * 20
+    rc, out, err = _no_repo_scan(bash, tmp_path, f"see {text} here\n")
+    assert (rc, out) == (0, ""), err
+
+
+def test_a_google_refresh_token_at_the_start_of_a_line_hits(bash, tmp_path):
+    value = "1/" + "/" + "c" * 20
+    rc, out, err = _no_repo_scan(bash, tmp_path, f"{value}\n")
+    assert (rc, out) == (1, "MESSAGE:1 google-token\n"), err
+    assert value not in out + err
+
+
+@pytest.mark.parametrize("value,cls", [
+    (GENERIC["anthropic-key"], "anthropic-key"),
+    ("sk-" + "ant-" + "x" * 40, "anthropic-key"),  # 32 or more characters after sk-
+    (GENERIC["openrouter-key"], "openrouter-key"),
+])
+def test_anthropic_and_openrouter_hit_their_own_class_only(bash, tmp_path, value, cls):
+    rc, out, err = _no_repo_scan(bash, tmp_path, f"key {value}\n")
+    assert (rc, out) == (1, f"MESSAGE:1 {cls}\n"), err
+
+
+# --- reserved test domains in any letter case ------------------------
+
+def test_reserved_domains_are_allowed_in_any_case(bash, tmp_path):
+    repo = make_repo(tmp_path)
+    addresses = [
+        "Friend" + "@" + "Example.COM",
+        "a" + "@" + "EXAMPLE.org",
+        "b" + "@" + "Example.Net",
+        "c" + "@" + "example.INVALID",
+    ]
+    for i, addr in enumerate(addresses, 1):
+        (repo / f"f{i}.txt").write_text(f"mail {addr}\n")
+    rc, out, err = scan(bash, repo)
+    assert (rc, out) == (0, ""), err
+
+
+def test_reserved_subdomains_and_endings_stay_hits(bash, tmp_path):
+    # no free label before or after the fixed names, because an allow
+    # rule removes its text before every check (a label could hide a secret)
+    repo = make_repo(tmp_path)
+    addresses = [
+        "a" + "@" + "mail.example.com",
+        "b" + "@" + "host.test",
+        "c" + "@" + "x.invalid",
+        "d" + "@" + "box.localhost",
+        "e" + "@" + "site.example",
+        "f" + "@" + "sub.Example.ORG",
+        "g" + "@" + "a.EXAMPLE.test",
+    ]
+    for i, addr in enumerate(addresses, 1):
+        (repo / f"f{i}.txt").write_text(f"mail {addr}\n")
+    rc, out, err = scan(bash, repo)
+    assert rc == 1, (out, err)
+    expected = {f"WORKTREE:f{i}.txt:1 email" for i in range(1, len(addresses) + 1)}
+    assert set(out.splitlines()) == expected
+
+
+def test_each_fixed_reserved_domain_is_allowed_in_any_case(bash, tmp_path):
+    # lower, upper and mixed case of each of the 5 fixed names: every letter
+    # class of the rule is used in both cases
+    repo = make_repo(tmp_path)
+    names = ["example.com", "example.net", "example.org", "example.invalid", "example.test"]
+    forms = []
+    for name in names:
+        forms += [name, name.upper(), name.capitalize(), name.swapcase().capitalize().swapcase()]
+    for i, dom in enumerate(forms, 1):
+        (repo / f"f{i}.txt").write_text("mail x" + "@" + dom + "\n")
+    rc, out, err = scan(bash, repo)
+    assert (rc, out) == (0, ""), err
+
+
+def test_a_secret_as_a_label_under_a_reserved_domain_is_found(bash, tmp_path):
+    repo = make_repo(tmp_path)
+    (repo / "a.txt").write_text("a" + "@" + PRIVATE["host"] + ".example.com\n")
+    (repo / "b.txt").write_text("b" + "@" + "mail." + PRIVATE["person"] + ".Example.ORG\n")
+    (repo / "c.txt").write_text("c" + "@" + GENERIC["ado-token"] + ".example.com\n")
+    (repo / "d.txt").write_text("d" + "@" + PRIVATE["host"] + ".test\n")
+    # a label after the fixed name is not allowed either
+    (repo / "e.txt").write_text("e" + "@" + "example.com." + PRIVATE["host"] + "\n")
+    (repo / "f.txt").write_text("f" + "@" + "Example.COM" + ".au\n")
+    rc, out, err = scan(bash, repo, denylist_file(tmp_path))
+    assert rc == 1, (out, err)
+    lines = set(out.splitlines())
+    assert {
+        "WORKTREE:a.txt:1 private:host",
+        "WORKTREE:b.txt:1 private:person",
+        "WORKTREE:c.txt:1 ado-token",
+        "WORKTREE:d.txt:1 private:host",
+        "WORKTREE:e.txt:1 private:host",
+        "WORKTREE:e.txt:1 email",
+        "WORKTREE:f.txt:1 email",
+    } <= lines
+
+
+def test_real_domains_near_the_reserved_ones_stay_hits(bash, tmp_path):
+    repo = make_repo(tmp_path)
+    addresses = [
+        "a" + "@" + "test.com",
+        "b" + "@" + "email.com",
+        "c" + "@" + "example.company.io",
+        "d" + "@" + "example.co",
+        "e" + "@" + "examples.com",
+        "f" + "@" + "mytest.co",
+        "g" + "@" + "x.testing",
+        "h" + "@" + "x.test.example.co.uk",
+        "i" + "@" + "myexample.com",
+    ]
+    for i, addr in enumerate(addresses, 1):
+        (repo / f"f{i}.txt").write_text(f"mail {addr}\n")
+    rc, out, err = scan(bash, repo)
+    assert rc == 1, (out, err)
+    expected = {f"WORKTREE:f{i}.txt:1 email" for i in range(1, len(addresses) + 1)}
+    assert set(out.splitlines()) == expected
+
+
+def test_private_word_in_front_of_a_mixed_case_reserved_domain_is_a_hit(bash, tmp_path):
+    repo = make_repo(tmp_path)
+    (repo / "a.txt").write_text(PRIVATE["person"] + "@" + "Example.COM\n")
+    (repo / "b.txt").write_text(PRIVATE["host"] + "@" + "EXAMPLE.test\n")
+    rc, out, err = scan(bash, repo, denylist_file(tmp_path))
+    assert rc == 1, (out, err)
+    assert set(out.splitlines()) == {
+        "WORKTREE:a.txt:1 private:person",
+        "WORKTREE:b.txt:1 private:host",
+    }
+

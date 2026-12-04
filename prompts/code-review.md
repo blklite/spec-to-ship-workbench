@@ -41,12 +41,22 @@ Give each finding 1 severity from the triage scale:
 
 Report only what you can point to. If you are not sure, say what would confirm it, and pick the lower severity.
 
+## Probability in this installation
+
+For each finding, state the probability in this installation: Certain (it occurred), Likely (a normal input or a normal day reaches it), Unlikely (it needs a rare input or timing), Contrived (it needs a state that this installation does not produce). Critical and High need Certain or Likely. Grade an Unlikely finding as Medium at most, and a Contrived finding as Low.
+
+- 1 owner runs this installation.
+- 1 family uses its apps.
+- Each host has 1 agent user and no other local user.
+- No app has public users.
+- Grade by this installation, not by the worst case anywhere.
+
 ## Output
 
-For each finding, most severe first:
+For each finding, most severe first, with its grade (Certain, Likely, Unlikely or Contrived):
 
 ```
-[<Severity>] <path>:<line> - <the defect, in 1 or 2 sentences>
+[<Severity>] <Grade> <path>:<line> - <the defect, in 1 or 2 sentences>
 Fix: <the concrete change that removes it>
 ```
 

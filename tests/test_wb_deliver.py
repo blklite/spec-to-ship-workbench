@@ -209,7 +209,7 @@ def test_the_log_ends_with_1_result_line(item, capsys, monkeypatch):
     assert capsys.readouterr().out == f"WB: DELIVER 7 STARTED - log {log}\n"
     assert cli.main(["deliver", "7", "--foreground"], cfg=item.cfg, personas=item.personas) == 0
     lines = capsys.readouterr().out.splitlines()
-    assert lines == [f"WB: DELIVER 7 MERGED {MERGE_SHA}"]
+    assert lines == ["DONE: owner (no Live steps line)", f"WB: DELIVER 7 MERGED {MERGE_SHA}"]
     assert re.fullmatch(r"WB: DELIVER 7 (MERGED [0-9a-f]{40}|WAIT .+|STOP .+)", lines[-1])
 
 
@@ -559,6 +559,27 @@ def test_an_unavailable_second_review_runs_again_after_a_stop(item):
     assert item.state()["records"]["gates"][0]["second"]["findings"] == 0
 
 
+@pytest.mark.parametrize("code", [0, 1])
+def test_a_code_review_unavailable_second_review_goes_to_the_gate(item, code):
+    """The form that the real second review prints when its runner is signed out."""
+    item.plan("second_review", {"out": "CODE-REVIEW: UNAVAILABLE (signed out)\n", "code": code})
+    assert item.run() == f"MERGED {MERGE_SHA}"
+    assert ["second-review", "CODE-REVIEW: UNAVAILABLE (signed out)"] in [r[-2:] for r in records(item)]
+    assert item.state()["records"]["gates"][0]["second"] is None
+
+
+@pytest.mark.parametrize("line", ["CODE-REVIEW: unavailable (x)", "CODE-REVIEW: UNKNOWN (x)",
+                                  "the review is UNAVAILABLE"])
+def test_a_second_review_line_of_neither_unavailable_form_stops(item, line):
+    item.plan("second_review", {"out": line + "\n"})
+    assert item.run() == f"STOP the second review: {line} (exit 0)"
+
+
+def test_a_code_review_unavailable_first_review_stops(item):
+    item.plan("code_review", {"out": "CODE-REVIEW: UNAVAILABLE (signed out)\n"})
+    assert item.run() == "STOP the code review: CODE-REVIEW: UNAVAILABLE (signed out) (exit 0)"
+
+
 def test_a_low_tier_item_has_no_second_review(item):
     item.set(tier="Low")
     assert item.run() == f"MERGED {MERGE_SHA}"
@@ -837,6 +858,17 @@ def test_an_unavailable_second_review_is_reused_after_a_gate_pass_and_a_stop_bef
     assert item.state()["records"]["gates"][0]["second"] is None
 
 
+def test_a_code_review_unavailable_second_review_is_reused_after_a_gate_pass_and_a_stop_before_the_merge(item):
+    medium = "CODE-REVIEW: 1 findings (0 critical, 0 high, 1 medium, 0 low)"
+    item.plan("second_review", {"out": "CODE-REVIEW: UNAVAILABLE (signed out)\n"}, {"out": medium + "\n"})
+    item.api.merge_error = 405
+    assert item.run().startswith("STOP the merge call failed: HTTP Error 405")
+    item.api.merge_error = None
+    assert item.run() == f"MERGED {MERGE_SHA}"
+    assert len(item.calls("second_review")) == 1 and len(item.calls("code_review")) == 1
+    assert item.state()["records"]["gates"][0]["second"] is None
+
+
 def test_a_merge_record_with_a_marker_for_another_head_gives_merged_with_0_calls(item):
     """A new head pushed after the merge of an older one: the merge record wins, whatever the markers say."""
     assert item.run() == f"MERGED {MERGE_SHA}"
@@ -865,7 +897,10 @@ def event_lines(it, kind: str) -> list[dict]:
 def test_a_merge_of_wb_deliver_writes_1_merge_event(item):
     assert item.run() == f"MERGED {MERGE_SHA}"
     assert item.run() == f"MERGED {MERGE_SHA}"  # a merged item: 0 calls and no second line
-    assert event_lines(item, "merge") == [{"kind": "merge", "item": "7", "sha": MERGE_SHA, "by": "main"}]
+    assert event_lines(item, "merge") == [{"kind": "merge", "item": "7", "sha": MERGE_SHA, "by": "main",
+                                          "done": "owner: no Live steps line",
+                                          "repo": "default", "tier": "Medium", "pr": 5, "ado": 7,
+                                          "value_points": 5, "value_category": "platform"}]
     assert event_lines(item, "stop") == []
 
 
@@ -882,15 +917,18 @@ def test_wb_record_and_wb_deliver_share_1_function_for_the_side_effects_of_a_rec
     assert seen == ["pr", "gate", "merge"]
     assert cli.main(["record", "7", "follow-up", "--item", "9"], cfg=item.cfg, personas=item.personas) == 0
     assert seen == ["pr", "gate", "merge", "follow-up"]
-    assert event_lines(item, "merge") == [{"kind": "merge", "item": "7", "sha": MERGE_SHA, "by": "main"}]
+    assert event_lines(item, "merge") == [{"kind": "merge", "item": "7", "sha": MERGE_SHA, "by": "main",
+                                          "done": "owner: no Live steps line",
+                                          "repo": "default", "tier": "Medium", "pr": 5, "ado": 7,
+                                          "value_points": 5, "value_category": "platform"}]
 
 
 def notify_at_8(it, monkeypatch) -> tuple[dt.datetime, list[dict]]:
-    """wb notify for the item at 8:00 in the zone, out of the quiet hours; its first run is done. The pushes."""
-    zone = ZoneInfo("America/New_York")
-    t8 = dt.datetime(2026, 11, 16, 8, tzinfo=zone).astimezone(dt.timezone.utc)  # out of the quiet hours
+    """wb notify for the item at 8:00 Central time, out of the quiet hours; its first run is done. The pushes."""
+    chi = ZoneInfo("America/North_Dakota/Center")
+    t8 = dt.datetime(2026, 11, 16, 8, tzinfo=chi).astimezone(dt.timezone.utc)  # out of the quiet hours
     monkeypatch.setattr(events, "_utc", lambda: t8.isoformat(timespec="seconds").replace("+00:00", "Z"))
-    it.cfg["pages"]["time_zone"] = "America/New_York"
+    it.cfg["pages"]["time_zone"] = "America/North_Dakota/Center"
     it.cfg["notify"] = {"command": ["unused"], "page_url": "", "quiet": "22:00-06:30", "digests": ["07:00", "19:00"],
                         "fyi_minutes": 30, "remind_hours": 4}
     pushes = []
@@ -983,3 +1021,120 @@ def test_deliver_runs_only_its_lists_ls_remote_and_the_api(item, monkeypatch):
         "delivery_check"] * 7 + ["ado"] * 3
     source = Path(deliver.__file__).read_text(encoding="utf-8")
     assert not re.search(r"^(import|from) (urllib|http|socket)", source, re.M) and "Popen" not in source
+
+
+# --- Low tier runs the second review in deliver when the spec asks ---
+
+def _set_low_spec(item, checks: str) -> None:
+    spec = item.tmp / "low-spec.md"
+    spec.write_text(f"# Example\n\n**Tier:** Low\n\n## Checks (Low tier)\n\n{checks}\n\n## Delivery\n\n1 PR.\n",
+                    encoding="utf-8")
+    item.set(tier="Low", spec={"path": str(spec), "sha256": "0" * 64})
+
+
+def test_a_low_tier_item_whose_spec_asks_runs_second_review(item):
+    _set_low_spec(item, "- Codex second review.")
+    assert item.run() == f"MERGED {MERGE_SHA}"
+    assert len(item.calls("second_review")) == 1
+    assert ["second-review", SECOND] in [r[-2:] for r in records(item)]
+    assert item.state()["records"]["gates"][0]["second"]["findings"] == 0
+
+
+def test_a_low_tier_item_whose_spec_asks_requires_second_review_setting(item):
+    _set_low_spec(item, "- A second-model review.")
+    item.cfg["deliver"]["default"]["second_review"] = []
+    assert item.run() == "STOP deliver.default.second_review is not set"
+    assert item.calls() == [] and item.api.calls == []
+
+
+def test_a_low_tier_item_whose_spec_cancels_ask_skips_second_review_and_its_setting(item):
+    _set_low_spec(item, "- Codex second review: not used.")
+    item.cfg["deliver"]["default"]["second_review"] = []
+    assert item.run() == f"MERGED {MERGE_SHA}"
+    assert item.calls("second_review") == []
+    assert "second-review" not in [r[-2] for r in records(item)]
+
+
+def test_a_low_tier_item_with_missing_spec_stops_before_first_call(item):
+    missing = item.tmp / "gone.md"
+    item.set(tier="Low", spec={"path": str(missing), "sha256": "0" * 64})
+    assert item.run().startswith("STOP cannot read spec:")
+    assert item.calls() == [] and item.api.calls == []
+
+
+@pytest.mark.parametrize("second_plan,expected", [
+    ({"out": "the second output\n" + SECOND + "\n"}, SECOND),
+    ({"out": "UNAVAILABLE: no answer\n", "code": 1}, "UNAVAILABLE: no answer"),
+])
+def test_a_low_tier_item_resumes_after_gate_with_missing_spec_and_keeps_second_review(item, second_plan, expected):
+    _set_low_spec(item, "- Codex second review.")
+    item.plan("second_review", second_plan)
+    item.api.merge_error = 405
+    assert item.run().startswith("STOP ")
+    deliver_dir = state.item_dir(item.cfg, "7") / "deliver" / item.head
+    assert (deliver_dir / "gate.done").is_file() and not (deliver_dir / "comment.html").exists()
+    Path(item.state()["spec"]["path"]).unlink()
+    item.api.merge_error = None
+    assert item.run() == f"MERGED {MERGE_SHA}"
+    assert len(item.calls("second_review")) == 1
+    assert expected in (deliver_dir / "comment.html").read_text(encoding="utf-8")
+
+
+def test_a_low_tier_resume_after_gate_uses_the_stored_decision_not_a_stale_second_review_marker(item):
+    """Rework round 1: a failed gate try ran the second review, then the spec stopped asking, then the gate passed
+    and the merge stopped. The resume takes the decision stored with the passed gate: no second review."""
+    _set_low_spec(item, "- Codex second review.")
+    item.gate("DELIVERY-CHECK: REFUSE something", 1)
+    assert item.run().startswith("STOP DELIVERY-CHECK: REFUSE")
+    deliver_dir = state.item_dir(item.cfg, "7") / "deliver" / item.head
+    assert (deliver_dir / "second_review.done").is_file()
+    Path(item.state()["spec"]["path"]).write_text(
+        "# Example\n\n**Tier:** Low\n\n## Checks (Low tier)\n\n- Codex second review: not used.\n", encoding="utf-8")
+    item.gate()
+    (deliver_dir / "gate_source.done").unlink()  # a new script
+    item.api.merge_error = 405
+    assert item.run().startswith("STOP ")
+    assert (deliver_dir / "gate.done").is_file() and not (deliver_dir / "comment.html").exists()
+    assert json.loads((deliver_dir / "gate-second-review.done").read_text(encoding="utf-8")) is False
+    item.api.merge_error = None
+    item.cfg["deliver"]["default"]["second_review"] = []
+    assert item.run() == f"MERGED {MERGE_SHA}"
+    assert len(item.calls("second_review")) == 1
+    comment = (deliver_dir / "comment.html").read_text(encoding="utf-8")
+    assert SECOND not in comment and "the second output" not in comment
+
+
+def test_a_low_tier_resume_after_gate_keeps_a_stored_ask_when_the_markers_are_gone(item):
+    """The stored decision, not the second_review marker, keeps the second review on a resume after the gate."""
+    _set_low_spec(item, "- Codex second review.")
+    item.api.merge_error = 405
+    assert item.run().startswith("STOP ")
+    deliver_dir = state.item_dir(item.cfg, "7") / "deliver" / item.head
+    assert json.loads((deliver_dir / "gate-second-review.done").read_text(encoding="utf-8")) is True
+    (deliver_dir / "second_review.done").unlink()
+    item.api.merge_error = None
+    item.cfg["deliver"]["default"]["second_review"] = []
+    assert item.run() == "STOP deliver.default.second_review is not set"
+
+
+# wb deliver prints the DONE line of its merge record, and the merge event has done
+
+
+@pytest.mark.parametrize("live, line, done", [
+    (None, "DONE: owner (no Live steps line)", "owner: no Live steps line"),
+    ("**Live steps:** none", "DONE: due ADO #" "7", "due")])
+def test_a_merge_of_wb_deliver_prints_the_done_line_before_the_result_line(item, capsys, live, line, done):
+    if live:
+        spec = item.tmp / "spec-live.md"
+        spec.write_text(SPEC.read_text(encoding="utf-8") + f"\n{live}\n", encoding="utf-8")
+        st = state.load(item.cfg, "7")
+        st["spec"]["path"] = str(spec)
+        state.save(item.cfg, st)
+    assert cli.main(["deliver", "7", "--foreground"], cfg=item.cfg, personas=item.personas) == 0
+    assert capsys.readouterr().out.splitlines() == [line, f"WB: DELIVER 7 MERGED {MERGE_SHA}"]
+    assert state.load(item.cfg, "7")["records"]["merge"]["done"] == done
+    assert event_lines(item, "merge") == [{"kind": "merge", "item": "7", "sha": MERGE_SHA, "by": "main", "done": done,
+                                          "repo": "default", "tier": "Medium", "pr": 5, "ado": 7,
+                                          "value_points": 5, "value_category": "platform"}]
+    assert cli.main(["deliver", "7", "--foreground"], cfg=item.cfg, personas=item.personas) == 0
+    assert capsys.readouterr().out.splitlines() == [f"WB: DELIVER 7 MERGED {MERGE_SHA}"]  # a resume: no new line

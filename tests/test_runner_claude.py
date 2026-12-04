@@ -1,4 +1,4 @@
-"""The Claude adapter runs `claude -p` with only the permissions
+"""the Claude adapter runs `claude -p` with only the permissions
 that the runner config states, and reads the text, usage and duration from JSON.
 
 A fake `claude` on PATH records its argv, folder and stdin and prints a
@@ -58,7 +58,8 @@ def test_argv_folder_and_stdin(work):
     assert c["status"] == "OK", c
     log = runner_fakes.logged(work)
     assert log["argv"] == ["-p", "--output-format", "stream-json", "--verbose", "--model", "test-model-a",
-                           "--allowedTools", "Read,Grep", "--permission-mode", "default",
+                           "--allowedTools", "Read,Grep", "--tools", "Read,Grep", "--disable-slash-commands",
+                           "--permission-mode", "default",
                            "--setting-sources", "", "--strict-mcp-config"]
     assert log["cwd"] == str((work / "work").resolve())
     assert log["stdin"].replace("\r\n", "\n") == ECHO
@@ -164,7 +165,7 @@ def test_unavailable_names_the_cli(tmp_path, monkeypatch):
 
 
 def test_unavailable_names_the_searched_path(tmp_path, monkeypatch):
-    """The reason keeps its first words and names the PATH it searched."""
+    """the reason keeps its first words and names the PATH it searched."""
     (tmp_path / "work").mkdir()
     (tmp_path / "echo.md").write_text(ECHO, encoding="utf-8")
     searched = str(tmp_path / "empty")
@@ -198,7 +199,7 @@ def test_unavailable_names_the_searched_path(tmp_path, monkeypatch):
     ({"mcp_config": "servers.json"}, "forbidden"),
     ({"add_dir": "/"}, "forbidden"),
     ({"extra_args": ["--verbose"]}, "forbidden"),
-    ({"tools": ["Bash"]}, "unknown key tools"),
+    ({"tools": ["Bash"]}, "tools names Bash, which allowed_tools does not name"),
 ])
 def test_forbidden_setting_is_a_usage_error(work, bad, match):
     with pytest.raises(UsageError, match=match):
@@ -314,7 +315,7 @@ def test_the_old_forms_give_a_report_of_1_text():
 
 
 def real_case() -> tuple[dict, dict]:
-    """The 2 results of a build step: the report, then the reply to a
+    """The 2 results of the build: the report, then the reply to a
     watcher. modelUsage and total_cost_usd hold the whole run; usage and
     duration_ms the last turn."""
     first = {"result": f"I built the item.\n\n## Report\n\nBUILD: READY {SHA}", "num_turns": 40,
@@ -911,7 +912,7 @@ NOT_PLAIN = {"e-acute": "\u00e9", "quote": '"', "backslash": "\\", "control": "\
     ("control", "the credentials file of the CLI can not be read"),
 ])
 def test_no_credential_is_unavailable_before_the_start(work, monkeypatch, case, reason):
-    """An unwrapped claude step with no secret to redact does not start."""
+    """an unwrapped claude step with no secret to redact does not start."""
     no_token_variable(monkeypatch)
     folder = credentials_folder(work, monkeypatch, "config_dir")
     secret = "wbtest" + uuid.uuid4().hex
@@ -938,7 +939,7 @@ def test_no_credential_is_unavailable_before_the_start(work, monkeypatch, case, 
 
 
 def test_a_short_value_that_is_not_plain_starts_the_step(work, monkeypatch):
-    """This binds the secrets only: a value under SECRET_MIN is no secret, whatever its characters."""
+    """binds the secrets only: a value under SECRET_MIN is no secret, whatever its characters."""
     no_token_variable(monkeypatch)
     text = json.dumps({"accessToken": "wbtest" + uuid.uuid4().hex, "name": 'Ren\u00e9e "R" \\'}, ensure_ascii=False)
     (credentials_folder(work, monkeypatch, "config_dir") / ".credentials.json").write_text(text, encoding="utf-8")
@@ -1012,3 +1013,89 @@ def test_a_missing_cli_with_no_credential_is_not_on_path(work, monkeypatch):
     c = run(work)
     assert c["status"] == "UNAVAILABLE"
     assert c["reason"].startswith("claude is not on PATH"), c["reason"]
+
+
+# --- a step loads only its allowed built-in tools and no skills -----
+
+def _example_tables() -> list[tuple[str, dict]]:
+    from runner import config
+    cfg = config.load_workbench(ROOT / "config" / "workbench.example.toml")
+    return [(n, t) for n, t in cfg["runners"].items() if t.get("adapter") == "claude"]
+
+
+_NO_TOOLS = {k: v for k, v in table().items() if k != "allowed_tools"}
+AC1_TABLES = _example_tables() + [("empty", table(allowed_tools=[])), ("none", _NO_TOOLS)]
+
+
+def test_the_example_config_has_claude_tables():
+    assert {n for n, _ in _example_tables()} >= {"claude", "claude-haiku", "claude-pr-check"}
+
+
+@pytest.mark.parametrize("name,t", AC1_TABLES, ids=[n for n, _ in AC1_TABLES])
+def test_argv_has_tools_and_no_slash_commands(name, t):
+    """AC 1 and AC 4: --tools with the allowed list ("" for none), --disable-slash-commands,
+    and the argv passes the last guard."""
+    claude.validate(name, t)
+    argv = claude.argv(t, "claude", ROOT)
+    assert argv.count("--tools") == 1
+    assert argv[argv.index("--tools") + 1] == ",".join(t.get("tools", t.get("allowed_tools", [])))
+    assert argv.count("--disable-slash-commands") == 1
+    adapters.check_argv(argv, "claude", claude.FORBIDDEN_ARGS)
+
+
+def test_no_allowed_tools_reaches_the_cli_as_no_tools(work):
+    run(work, _NO_TOOLS)
+    argv = runner_fakes.logged(work)["argv"]
+    assert argv[argv.index("--tools") + 1] == ""
+    assert "--disable-slash-commands" in argv and "--allowedTools" not in argv
+
+
+def test_tools_key_narrows_the_loaded_tools(work):
+    """AC 2: tools, a subset of allowed_tools, is the list of --tools; --allowedTools stays."""
+    run(work, table(tools=["Read"]))
+    argv = runner_fakes.logged(work)["argv"]
+    assert argv[argv.index("--tools") + 1] == "Read"
+    assert argv[argv.index("--allowedTools") + 1] == "Read,Grep"
+
+
+def test_an_empty_tools_key_loads_no_tool():
+    t = table(tools=[])
+    claude.validate("c", t)
+    argv = claude.argv(t, "claude", ROOT)
+    assert argv[argv.index("--tools") + 1] == ""
+
+
+@pytest.mark.parametrize("tools,match", [
+    (["Bash"], "^runner c: tools names Bash, which allowed_tools does not name$"),
+    (["Read", "default"], "^runner c: tools names default, which allowed_tools does not name$"),
+    ("Read", "tools must be a list of strings"),
+    (["Bash(rm *)"], "tools must match"),
+    (["Read", "Read"], "tools lists a value twice"),
+])
+def test_a_bad_tools_key_is_a_usage_error(work, tools, match):
+    with pytest.raises(UsageError, match=match):
+        run(work, table(tools=tools))
+    assert not (work / "cli-log.json").exists()
+    assert not (work / "run").exists()
+
+
+@pytest.mark.parametrize("key", ["skills", "slash_commands"])
+def test_a_skills_key_is_forbidden(work, key):
+    """AC 3."""
+    with pytest.raises(UsageError, match=f"^runner c: {key} is forbidden: a worker step loads no skill or slash command$"):
+        run(work, table(**{key: ["review"]}))
+    assert not (work / "cli-log.json").exists()
+    assert not (work / "run").exists()
+
+
+@pytest.mark.parametrize("extra", [{}, {"tools": ["default"]}], ids=["inherited", "explicit"])
+@pytest.mark.parametrize("name", ["default", "Default"])
+def test_default_is_not_a_tool_name(work, name, extra):
+    """Review finding: --tools default loads every built-in tool, so the name is refused
+    in allowed_tools, whether --tools gets it from allowed_tools or from the tools key."""
+    if extra:
+        extra = {"tools": [name]}
+    with pytest.raises(UsageError, match=f"^runner c: allowed_tools names {name}, which --tools loads as every built-in tool$"):
+        run(work, table(allowed_tools=["Read", name], **extra))
+    assert not (work / "cli-log.json").exists()
+    assert not (work / "run").exists()

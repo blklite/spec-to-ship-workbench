@@ -1,4 +1,4 @@
-"""The look of `wb pages`, its colour tokens, and the light and dark modes."""
+"""the look of `wb pages`, its colour tokens, and the light and dark modes."""
 
 from __future__ import annotations
 
@@ -32,7 +32,7 @@ def test_the_2_dark_rules_hold_the_same_values():
 
 def test_a_light_choice_keeps_light_on_a_dark_os():
     """The dark media rule applies only with no data-theme, so data-theme="light" keeps the :root values."""
-    assert len(re.findall(r"@media", pages.STYLE)) == 1
+    assert len(re.findall(r"@media", pages.STYLE)) == 2
     assert len(DARK_MEDIA.findall(pages.STYLE)) == 1 and len(DARK_CHOICE.findall(pages.STYLE)) == 1
     assert 'data-theme="light"' not in pages.STYLE.split("@media")[1].split("}")[0]
 
@@ -50,13 +50,13 @@ def b64_sha256(text: str) -> str:
     return base64.b64encode(hashlib.sha256(text.encode("utf-8")).digest()).decode("ascii")
 
 
-FAKE_THEME_ID = "fake.theme_key-1"
+FAKE_KEY = "fake.theme_key-1"
 
 
 def test_the_scripts_are_the_shell_scripts_with_the_key():
-    """The SHA-256 of each script of the site viewer shell, with FAKE_THEME_ID in place of its key literal: an
+    """The SHA-256 of each script of the site viewer shell, with FAKE_KEY in place of its key literal: an
     independent copy, computed from the shell text and not from wb/theme.py. The live hashes are a gate check."""
-    head, control = theme.scripts(FAKE_THEME_ID)
+    head, control = theme.scripts(FAKE_KEY)
     assert b64_sha256(head) == "Vav92c3Ta34s/IoEMOJNZKoGYzb52lhdjlk4aWNzrsE="
     assert b64_sha256(control) == "7tZJMJS8mwIJ3OGXANAOe4b/CYeN8CwhZKsR8K6ShHI="
     for script in (theme.HEAD_SCRIPT, theme.CONTROL_SCRIPT):  # the key is config, never a literal of the code
@@ -133,7 +133,7 @@ SERIES = [f"--series-{k}" for k in range(1, 7)] + ["--mark"]
 
 
 def test_each_series_passes_3_to_1_in_each_mode():
-    """The chart colours of the results page against a card (WCAG 1.4.11); the chart text is a text token."""
+    """The chart colours against a card (WCAG 1.4.11); the chart text is a text token."""
     for mode in modes():
         for token in SERIES:
             assert re.fullmatch(r"#[0-9a-f]{6}", mode[token]), (mode["color-scheme"], token)

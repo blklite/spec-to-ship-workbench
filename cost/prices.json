@@ -1,5 +1,5 @@
 {
- "source": "List prices in USD per million tokens (standard tier), from the vendors' pricing pages, checked on 2026-10-10: https://platform.claude.com/docs/en/about-claude/pricing (Anthropic) and https://developers.openai.com/api/docs/pricing (OpenAI). claude-haiku-5-5 and gpt-6.1-sol carry their short-prompt prices (Haiku 5.5: a prompt of up to 100,000 tokens; gpt-6.1-sol: up to 272K input tokens); a longer request costs more, which this file does not model. Check them against the current price list before you rely on a figure. local is the model of each call of the opencode adapter (a local model behind an OpenAI-compatible API on the owner's own host): it costs $0 for each token.",
+ "source": "List prices in USD per million tokens (standard tier), from the vendors' pricing pages, checked on 2026-10-10: https://platform.claude.com/docs/en/about-claude/pricing (Anthropic) and https://developers.openai.com/api/docs/pricing (OpenAI). claude-haiku-5-5 and gpt-6.1-sol carry their short-prompt prices (Haiku 5.5: a prompt of up to 100,000 tokens; gpt-6.1-sol: up to 272K input tokens); a longer request costs more, which this file does not model. Check them against the current price list before you rely on a figure. local is the model of each call of the opencode adapter (a local model behind an OpenAI-compatible API on the owner's own host): it costs $0 for each token. gemini-4-neon-high (the model of the antigravity adapter) is at the list price of Google's Gemini API pricing page, https://ai.google.dev/gemini-api/docs/pricing, as the item that added it states it on 2026-11-21; each run is priced at list, also on a subscription sign-in. Its usage rule: total = input + output, the output count includes the thinking tokens, and the cache reads are counted apart from the input. gpt-6.2-sol was checked on 2026-11-28 on the same OpenAI page. It carries its short-prompt price (up to 272K input tokens); a longer request costs more, which this file does not model.",
  "cache_write_multiplier": {
   "5m": 1.25,
   "1h": 2.0
@@ -31,10 +31,20 @@
    "output": 10.0,
    "cache_read": 0.1
   },
+  "gpt-6.2-sol": {
+   "input": 2.0,
+   "output": 10.0,
+   "cache_read": 0.1
+  },
   "local": {
    "input": 0.0,
    "output": 0.0,
    "cache_read": 0.0
+  },
+  "gemini-4-neon-high": {
+   "input": 3.0,
+   "output": 15.0,
+   "cache_read": 0.15
   }
  }
 }

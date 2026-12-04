@@ -6,17 +6,42 @@
 # "allow <extended regex>" replaces a match by a space before the scan, so a
 # placeholder in the docs or the commit trailer of a tool is not a hit. An
 # allow rule removes only the text it matches; the rest of the line is still
-# scanned. The example-domain rule removes only the domain part, so a private
-# word in front of it is still found.
-
-allow @example\.(com|org|net|invalid)([^A-Za-z0-9.-]|$)
+# scanned.
+#
+# Reserved test and example domains (RFC 2606 and RFC 6761), as 5 fixed names
+# right after the "@": example.com, example.net, example.org, example.invalid
+# and example.test. Each letter uses a bracket class so any letter
+# case matches (portable awk has no case-insensitive flag for 1 rule). There is
+# no free label before or after the fixed name: an allow rule removes its text
+# before every check, so a free label would hide a private word or a token used
+# as that label (mail.<host>.example.com). The rule removes only the domain part
+# from "@" on, so a private word in front of it is still found.
+allow @[Ee][Xx][Aa][Mm][Pp][Ll][Ee]\.([Cc][Oo][Mm]|[Nn][Ee][Tt]|[Oo][Rr][Gg]|[Ii][Nn][Vv][Aa][Ll][Ii][Dd]|[Tt][Ee][Ss][Tt])([^A-Za-z0-9.-]|$)
 allow noreply@anthropic\.com([^A-Za-z0-9.-]|$)
 
 # A systemd instance unit such as getty@tty1.service, or its drop-in folder
 # getty@tty1.service.d, is not an email address. Like the
-# example-domain rule, it removes only the part from the "@" on, so a private
+# reserved-domain rule, it removes only the part from the "@" on, so a private
 # word in front of it is still found.
 allow @[A-Za-z0-9_.:-]*\.(service|socket|target|timer|mount)(\.d)?([^A-Za-z0-9.-]|$)
+
+# An SCP-style git remote such as git@github.com:<account>/<repo>.git is not an
+# email address. The rule needs the exact user "git" with a
+# boundary in front, so a real address at the same host (<name>@github.com:)
+# is still found. It removes only "git@<host>:", so the account and the
+# repository name after it are still scanned.
+allow (^|[^A-Za-z0-9._%+-])git@(github|gitlab)\.com:
+
+# The whole tailnet range 100.64.0.0/10 (RFC 6598) is public knowledge, not a
+# host address. A unit may allow it, for example IPAddressAllow= (
+# ). The rule needs the literal network address with "/10", so every host
+# address in the range, and the network address without "/10", are still found.
+allow (^|[^0-9.])100\.64\.0\.0/10([^0-9]|$)
+
+# The home folder of the agent user is a real path in the unit files and the deploy docs of the
+# home server. Like the other rules, it removes only the folder name. A path of
+# any other user, and a private word in front, are still found.
+allow (^|[^A-Za-z0-9._/-])/home/(owner)([^A-Za-z0-9._-]|$)
 
 # A user folder: /home/<name>, /Users/<name>, C:\Users\<name>, C:/Users/<name>,
 # and the Git Bash, WSL and file URL forms /c/Users/<name>, /mnt/c/Users/<name>
@@ -52,6 +77,20 @@ github-token github_pat_[A-Za-z0-9_]{40,}
 # Anthropic and OpenRouter API keys
 anthropic-key sk-ant-[A-Za-z0-9_-]{20,}
 openrouter-key sk-or-v1-[A-Za-z0-9]{32,}
+
+# OpenAI API keys
+# The left boundary keeps task-, risk- or task-admin- text with a long id from a hit.
+openai-key (^|[^A-Za-z0-9_-])sk-[A-Za-z0-9]{32,}
+openai-key (^|[^A-Za-z0-9_-])sk-proj-[A-Za-z0-9_-]{20,}
+openai-key (^|[^A-Za-z0-9_-])sk-svcacct-[A-Za-z0-9_-]{20,}
+openai-key (^|[^A-Za-z0-9_-])sk-admin-[A-Za-z0-9_-]{20,}
+
+# Google API keys and tokens
+# the 1// line has a left boundary, so a double slash in a URL or a path does not hit.
+google-key AIza[0-9A-Za-z_-]{35}
+google-token ya29\.[A-Za-z0-9_.-]{20,}
+google-token (^|[^A-Za-z0-9_/:.-])1//[A-Za-z0-9_-]{20,}
+google-secret GOCSPX-[A-Za-z0-9_-]{10,}
 
 # Azure DevOps personal access tokens: the 52-character base32 form and the
 # 84-character form with the AZDO signature

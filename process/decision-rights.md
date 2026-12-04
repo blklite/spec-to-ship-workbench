@@ -16,7 +16,7 @@
 - A change of scope: more pages, files or services than the spec names.
 - **A test removal.** The removal of a test, or a change that makes the logic of a test weaker. The owner approves a removal at intake: the spec lists the tests that the item may retire. A test that carries a marker with the event that ends it is retired by an agent alone at that event; this applies to tests written after the marker rule exists. An agent never removes a different test alone.
 - Each High tier action. The list is `config:tiers.high.actions`; the example config names credentials, auth, data migrations, a delete of live data, production access and the network edge.
-- **A merge, and a write to live data.** For a Low tier item with all checks green, 1 approval from the owner covers the merge and the live write. After `config:delivery.low_tier_auto_after` Low items with no defect found after delivery, both become automatic, with an alert.
+- **A merge, and a write to live data.** For a Low tier item with all checks green, 1 approval from the owner covers the merge and the live write. After `config:delivery.low_tier_auto_after` Low items with no defect found after delivery, both become automatic, with an alert. After the owner's approval in words, the session that holds the item runs the merge, and the owner gets no merge command to run ([meeseeks.md](meeseeks.md)).
 - **The lower of 2 severities.** An action that follows the lower of 2 severities of 1 finding ([triage.md](triage.md), "A different severity").
 - More budget.
 

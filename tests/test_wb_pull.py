@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import json
 import os
@@ -11,7 +12,7 @@ from pathlib import Path
 
 import pytest
 
-from wb import state
+from wb import events, state
 from wb.cli import main
 from wb_fakes import make_cfg
 
@@ -349,7 +350,7 @@ def test_a_file_that_changes_after_the_lstat_is_refused(home, tmp_path, capsys, 
 
 
 def overlap(cfg, monkeypatch, first, second) -> tuple:
-    """First answers A and waits inside machine.store until second loads the state, or for
+    """first answers A and waits inside machine.store until second loads the state, or for
     1 s. With the lock second cannot load before the save, so the wait times out. (the 2 results)"""
     from wb import machine
 
@@ -456,7 +457,7 @@ posix_only = pytest.mark.skipif(sys.platform == "win32", reason="on Windows the 
 
 
 def long_name(queue: Path, head: str, fill: str = "x") -> str:
-    """A queue name of NAME_MAX bytes that starts with head; built at run time."""
+    """a queue name of NAME_MAX bytes that starts with head; built at run time."""
     n = os.pathconf(queue, "PC_NAME_MAX")
     return head + fill * (n - len(head.encode("utf-8")) - len(".json")) + ".json"
 
@@ -508,3 +509,140 @@ def test_a_character_across_byte_200_is_not_cut(home, capsys, char):
     assert pull(cfg, personas, queue) == 0
     names = [os.fsencode(p.name) for p in (queue / "refused").iterdir()]
     assert [n.decode("utf-8") for n in names] == ["a" * keep + ".json.reason"]
+
+
+# Snooze (S), Ack (K) and Talk (T) of waits.html: the qhash is the ref of the open wait
+
+
+def event_lines(cfg) -> list[dict]:
+    path = state.home(cfg) / events.FILE
+    return [json.loads(x) for x in path.read_text(encoding="utf-8").splitlines()] if path.exists() else []
+
+
+@pytest.mark.parametrize("option,kind", [("S", "snooze"), ("K", "ack"), ("T", "talk")])
+@pytest.mark.parametrize("wait", ["case 2", "case 3", "case 4", "ready"])
+def test_snooze_ack_and_talk_append_1_line(home, capsys, option, kind, wait):
+    cfg, personas, queue = home
+    q = state.load(cfg, "b1")["question"]
+    if wait == "ready":
+        set_question(cfg, stage="delivery", status="ready", tier="High", question=None)
+        ref = events.key("ready", "b1")
+    else:
+        set_question(cfg, question={**q, "case": int(wait[5:])})
+        ref = events.key(int(wait[5:]), TEXT)
+    before = state_bytes(cfg)
+    put(queue, "a1.json", {"id": "b1", "qhash": ref, "option": option})
+    assert pull(cfg, personas, queue) == 0
+    assert last_line(capsys) == "PULL: answered=1 refused=0"
+    assert [{k: v for k, v in x.items() if k != "time"} for x in event_lines(cfg)] == [
+        {"v": 1, "kind": kind, "item": "b1", "ref": ref}]
+    assert state_bytes(cfg) == before  # no answer: the item still waits
+    assert [p.name for p in (queue / "done").iterdir()] == ["a1.json"] and not list((queue / "refused").iterdir())
+
+
+@pytest.mark.parametrize("case,reason", [
+    ("the ref of a ready", "the qhash does not match the current question"),
+    ("the ref of another case", "the qhash does not match the current question"),
+    ("the qhash of the question", "the letter is not an option of the question"),
+    ("merged ready", "item b1 does not wait for the owner (status ready)"),
+    ("Medium ready", "item b1 does not wait for the owner (status ready)"),
+    ("case 3, the ref of a ready", "the item waits at case 3, which the owner answers at the host terminal")])
+def test_a_snooze_with_a_wrong_ref_is_refused(home, capsys, case, reason):
+    cfg, personas, queue = home
+    ref = events.key(2, TEXT)
+    if case == "the ref of a ready":
+        ref = events.key("ready", "b1")
+    elif case == "the ref of another case":
+        ref = events.key(3, TEXT)
+    elif case == "the qhash of the question":
+        ref = QHASH
+    elif case in ("merged ready", "Medium ready"):
+        set_question(cfg, stage="delivery", status="ready", tier="High" if case == "merged ready" else "Medium",
+                     question=None, records={"merge": {"sha": "0" * 40}} if case == "merged ready" else {})
+        ref = events.key("ready", "b1")
+    else:
+        set_question(cfg, question={**state.load(cfg, "b1")["question"], "case": 3})
+        ref = events.key("ready", "b1")
+    before = state_bytes(cfg)
+    put(queue, "x.json", {"id": "b1", "qhash": ref, "option": "S"})
+    assert pull(cfg, personas, queue) == 0
+    assert last_line(capsys) == "PULL: answered=0 refused=1"
+    assert (queue / "refused" / "x.json.reason").read_text(encoding="utf-8") == reason + "\n"
+    assert event_lines(cfg) == [] and state_bytes(cfg) == before
+
+
+def test_a_snooze_whose_event_line_fails_stays_in_the_queue(home, capsys):
+    cfg, personas, queue = home
+    (state.home(cfg) / events.FILE).mkdir()  # the append fails
+    put(queue, "a1.json", {"id": "b1", "qhash": events.key(2, TEXT), "option": "S"})
+    assert pull(cfg, personas, queue) == 0
+    out = capsys.readouterr()
+    assert out.out.splitlines()[-1] == "PULL: answered=0 refused=0"
+    assert out.err.startswith("wb: the snooze event of item b1 was not written: ")
+    assert (queue / "a1.json").is_file() and not list((queue / "done").iterdir())
+    (state.home(cfg) / events.FILE).rmdir()
+    assert pull(cfg, personas, queue) == 0  # the next pull takes it
+    assert last_line(capsys) == "PULL: answered=1 refused=0" and [x["kind"] for x in event_lines(cfg)] == ["snooze"]
+
+
+# 2 pulls of 1 queue give 1 event line, and both finish the queue
+
+
+def two_runs(home, monkeypatch, after: bool) -> None:
+    """The queue holds an S file of b1 and a bad file. A wrapper of answer_lock runs a full pass `other` before the
+    first lock (after False: run B read the file, run A passes) or right after its release (after True)."""
+    from wb import pull as pull_module
+
+    cfg, personas, queue = home
+    put(queue, "a1.json", {"id": "b1", "qhash": events.key(2, TEXT), "option": "S"})
+    put(queue, "b2.json", b"not json")
+    lock, fired = state.answer_lock, []
+
+    @contextlib.contextmanager
+    def wrapped(*args):
+        first = not fired
+        fired.append(1)
+        if first and not after:
+            pull_module.pull(cfg, str(queue))
+        with lock(*args):
+            yield
+        if first and after:
+            pull_module.pull(cfg, str(queue))
+
+    monkeypatch.setattr(state, "answer_lock", wrapped)
+    pull_module.pull(cfg, str(queue))
+    assert [x["kind"] for x in event_lines(cfg)] == ["snooze"]
+    assert [p.name for p in (queue / "done").iterdir()] == ["a1.json"]
+    assert [p.name for p in (queue / "refused").iterdir()] == ["b2.json.reason"]
+    assert not list(queue.glob("*.json"))
+
+
+def test_a_run_that_read_the_file_before_its_lock_skips_it_after_another_run_took_it(home, monkeypatch):
+    two_runs(home, monkeypatch, after=False)
+
+
+def test_a_run_that_starts_right_after_the_lock_is_released_finds_the_file_moved(home, monkeypatch):
+    two_runs(home, monkeypatch, after=True)
+
+
+def test_a_run_skips_a_file_that_took_the_place_of_the_one_it_read(home, monkeypatch):
+    cfg, personas, queue = home
+    ask = {"id": "b1", "qhash": events.key(2, TEXT), "option": "S"}
+    put(queue, "a1.json", ask)
+    lock, fired = state.answer_lock, []
+
+    @contextlib.contextmanager
+    def wrapped(*args):
+        if not fired:  # a run took the file, then the writer of the queue made a new file of the same name
+            fired.append(1)
+            (queue / "a1.json").rename(queue / "done" / "a1.json")
+            put(queue, "a1.json", ask)
+        with lock(*args):
+            yield
+
+    monkeypatch.setattr(state, "answer_lock", wrapped)
+    from wb import pull as pull_module
+
+    assert pull_module.pull(cfg, str(queue)) == (0, 0)
+    assert event_lines(cfg) == [] and (queue / "a1.json").exists()  # the new file waits for the next pull
+    assert pull_module.pull(cfg, str(queue)) == (1, 0) and [x["kind"] for x in event_lines(cfg)] == ["snooze"]

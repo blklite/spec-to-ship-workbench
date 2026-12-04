@@ -2,10 +2,12 @@
 
     python -m wb.mcp
 
-MCP over stdio: JSON-RPC 2.0, 1 message for each line. 4 tools, each a call of
-the wb command of the same name: wb_status, wb_intake, wb_answer and
-wb_run_next. No tool approves, merges or runs a shell: an approval is given at
-the host terminal only (wb approve).
+MCP over stdio: JSON-RPC 2.0, 1 message for each line. 6 tools, each a call of
+the wb command of the same name: wb_status, wb_intake, wb_answer (with --by,
+default owner), wb_rework (with --by main), wb_run_next and wb_wait. wb_intake and wb_answer pass --front-end:
+a wait of case 1, 3 or 4 is cleared at the host terminal only. No tool approves,
+merges or runs a shell: an approval is given at the host terminal only
+(wb approve).
 """
 
 from __future__ import annotations
@@ -22,7 +24,7 @@ import traceback
 from pathlib import Path
 
 from runner import UsageError, config
-from wb import cli, intake, state
+from wb import cli, intake, machine, state, watch
 
 NAME = "wb"
 VERSIONS = ("2025-06-18", "2025-03-26", "2024-11-05")  # the newest first
@@ -43,8 +45,15 @@ TOOLS = [
           repo="optional: a name of [repos] in the config (wb intake --repo); none for the origin of the"
                " runner clone, or the repository of the old state in an amendment"),
     _tool("wb_answer", "Store the owner's answer to a case 2 stop and set the item running (wb answer).",
-          ["id", "answer"], id=ID, answer="the owner's words"),
+          ["id", "answer"], id=ID, answer="the owner's words",
+          by="optional: main (the main session) or owner (wb answer --by); none for owner"),
+    _tool("wb_rework", "Start 1 rework round of a ready item with the findings to repair; it starts no run"
+                       " (wb rework --by main).", ["id", "answer"], id=ID, answer="the words for the rework step"),
     _tool("wb_run_next", "Start the detached run of the item and return at once (wb run-next).", ["id"], id=ID),
+    _tool("wb_wait", "Block until 1 named item changes stage, status or closed state, gets an ending event,"
+                     " or hits the time limit (wb wait).", ["ids"],
+          ids="space-separated item ids: letters, digits, - and _",
+          seconds="optional: whole seconds to wait, at most wait.mcp_max_seconds"),
 ]
 SCHEMAS = {t["name"]: t["inputSchema"] for t in TOOLS}
 # An absolute path, POSIX or Windows; "0/2" and "a/b" are not. Right after a quote, all up to the same
@@ -72,8 +81,7 @@ def _status(cfg, personas, args) -> list[str]:
     return ["status"] if args.get("id") is None else ["status", args["id"]]
 
 
-# The waits that only the owner clears at the host terminal (wb/README.md)
-OWNER_WAITS = {1: "the budget stop", 3: "the High tier wait", 4: "the round limit"}
+OWNER_WAITS = machine.OWNER_WAITS  # the waits that only the owner clears at the host terminal
 
 
 def _owner_wait(cfg, item_id: str, command: str, cases) -> None:
@@ -103,19 +111,48 @@ def _intake(cfg, personas, args) -> list[str]:
     # A new file for each text: a refused amendment keeps the spec that the state names.
     path = state.item_dir(cfg, args["id"]) / "specs" / f"{hashlib.sha256(data).hexdigest()[:16]}.md"
     repo = [f"--repo={args['repo']}"] if "repo" in args else []
-    return ["intake", str(path), "--id", args["id"], *repo]  # call() writes the file
+    return ["intake", str(path), "--id", args["id"], *repo, "--front-end"]  # call() writes the file
 
 
 def _answer(cfg, personas, args) -> list[str]:
-    _owner_wait(cfg, args["id"], "ANSWER", (4,))  # the CLI answers case 4; a front end does not; it refuses 1 and 3
-    return ["answer", args["id"], "--file"]
+    _owner_wait(cfg, args["id"], "ANSWER", (4,))  # early; --front-end refuses each case but 2 under the lock
+    by = args.get("by", "owner")
+    if by not in ("main", "owner"):  # before the argv: "-x" is not a flag
+        raise Refused(f"wb_answer: bad by {by!r}: use main or owner")
+    return ["answer", args["id"], "--by", by, "--front-end", "--file"]  # call() appends the file
+
+
+def _rework(cfg, personas, args) -> list[str]:
+    return ["rework", args["id"], "--by", "main", "--file"]  # the owner uses the CLI with --by owner
 
 
 def _run_next(cfg, personas, args) -> list[str]:
     return ["run-next", args["id"]]  # never --foreground: the run is detached
 
 
-CALLS = {"wb_status": _status, "wb_intake": _intake, "wb_answer": _answer, "wb_run_next": _run_next}
+def _wait(cfg, personas, args) -> list[str]:
+    wcfg = watch.wait_config(cfg)
+    ids = list(dict.fromkeys(args["ids"].split()))
+    if not ids:
+        raise Refused("wb_wait: the argument ids holds no id")
+    for item_id in ids:
+        state.check_id(item_id)  # before the argv: "-x" is not a flag, "../x" not a folder
+    cap = wcfg["mcp_max_seconds"]
+    if "seconds" in args:
+        raw = args["seconds"]
+        try:
+            seconds = int(raw) if re.fullmatch(r"[0-9]+", raw) else None
+        except ValueError:
+            seconds = None
+        if seconds is None or not 1 <= seconds <= cap:
+            raise Refused(f"wb_wait: seconds must be a whole number from 1 to {cap}")
+    else:
+        seconds = min(wcfg["default_seconds"], cap)
+    return ["wait", *ids, "--timeout", str(seconds)]
+
+
+CALLS = {"wb_status": _status, "wb_intake": _intake, "wb_answer": _answer, "wb_rework": _rework,
+         "wb_run_next": _run_next, "wb_wait": _wait}
 
 
 def _one_line(text: str, cfg: dict | None, item_id: str | None) -> str:
@@ -136,6 +173,15 @@ def _one_line(text: str, cfg: dict | None, item_id: str | None) -> str:
         return inner.sub(path, p) if m.re is PATH and m.group(1) else p  # a kept quote: each path in it
 
     return PATH.sub(path, " ".join(text.split()))
+
+
+def _redact_state_home(text: str, cfg: dict) -> str:
+    """Each path under state.home as <path>, whole: state.read_json names it with no quote, and the home may hold a space."""
+    text = " ".join(text.split())
+    with contextlib.suppress(UsageError):
+        home = re.escape(" ".join(str(state.home(cfg)).split()))
+        text = re.sub(r"(?<![\w.~])" + home + r"(?:[\\/][^\s'\":,;()]*)?(?![\w.~-])", "<path>", text)
+    return text
 
 
 def call(name: str, args, cfg=None, personas=None) -> tuple[str, bool]:
@@ -168,7 +214,7 @@ def call(name: str, args, cfg=None, personas=None) -> tuple[str, bool]:
                 if new and code != 0 and not (state.exists(cfg, args["id"]) and state.load(cfg, args["id"])
                                               ["spec"]["path"] == str(path.resolve())):
                     path.unlink(missing_ok=True)
-        elif name != "wb_answer":
+        elif name not in ("wb_answer", "wb_rework"):
             code, out, err = _run(argv, cfg, personas)
         else:
             fd, tmp = tempfile.mkstemp(suffix=".md")
@@ -184,9 +230,11 @@ def call(name: str, args, cfg=None, personas=None) -> tuple[str, bool]:
     except Exception:
         traceback.print_exc(file=sys.stderr)
         return f"wb: {name} failed: an internal error (the detail is on the stderr of the server)", True
-    if code == 0:
+    if code == 0 or (name == "wb_wait" and code == 3):
         return out.rstrip("\n"), False
     lines = (out if code == 1 else err).splitlines() or [f"wb: exit {code}"]
+    if name == "wb_wait":
+        return _one_line(_redact_state_home(lines[-1], cfg), cfg, None), True
     # a refused intake: its last line, then each problem
     text = lines[-1] + (": " + "; ".join(lines[:-1]) if len(lines) > 1 else "")
     return _one_line(text, cfg, item_id), True
@@ -208,7 +256,7 @@ def handle(msg, cfg=None, personas=None) -> dict | None:
     if method == "initialize":
         version = params.get("protocolVersion")
         result = {"protocolVersion": version if version in VERSIONS else VERSIONS[0],
-                  "capabilities": {"tools": {}}, "serverInfo": {"name": NAME, "version": "0.2.0"}}
+                  "capabilities": {"tools": {}}, "serverInfo": {"name": NAME, "version": "0.3.0"}}
     elif method == "tools/list":
         result = {"tools": TOOLS}
     elif method == "tools/call":

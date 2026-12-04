@@ -1,10 +1,11 @@
-"""The repository of an item. The config names the repositories
+"""the repository of an item. The config names the repositories
 in [repos]; `wb intake --repo <name>` writes the name and its URL into the
 state; an unknown name, or a new URL while the work folder exists, is refused.
 """
 
 from __future__ import annotations
 
+import hashlib
 from pathlib import Path
 
 import pytest
@@ -94,13 +95,13 @@ def work(cfg, item="7"):
 
 
 def test_intake_with_repo_writes_the_name_and_the_url(env, capsys):
-    assert run(env, capsys, "--repo", "other_2") == (0, ["WB: INTAKE OK 7"])
+    assert run(env, capsys, "--repo", "other_2") == (0, ["NOTE: no ruling check is configured", "WB: INTAKE OK 7"])
     assert work(env[0]) == ("other_2", URL_B)
 
 
-def test_intake_without_repo_writes_null(env, capsys):
+def test_intake_without_repo_writes_default(env, capsys):
     assert run(env, capsys)[0] == 0
-    assert work(env[0]) == (None, None)
+    assert work(env[0]) == ("default", None)
 
 
 def test_an_amendment_without_repo_keeps_the_old_repo(env, capsys):
@@ -111,12 +112,12 @@ def test_an_amendment_without_repo_keeps_the_old_repo(env, capsys):
     assert work(cfg) == ("widget", URL_A)
 
 
-def test_an_amendment_without_repo_keeps_null(env, capsys):
+def test_an_amendment_without_repo_keeps_default(env, capsys):
     cfg, _ = env
     assert run(env, capsys)[0] == 0
     wait(cfg)
     assert run(env, capsys)[0] == 0
-    assert work(cfg) == (None, None)
+    assert work(cfg) == ("default", None)
 
 
 def test_an_amendment_with_repo_sets_the_new_repo(env, capsys):
@@ -127,7 +128,7 @@ def test_an_amendment_with_repo_sets_the_new_repo(env, capsys):
     assert work(cfg) == ("other_2", URL_B)
 
 
-def test_an_amendment_of_a_state_of_before_repos_keeps_null(env, capsys):
+def test_an_amendment_of_a_state_of_before_repos_writes_default(env, capsys):
     cfg, _ = env
     assert run(env, capsys)[0] == 0
     st = state.load(cfg, "7")
@@ -135,7 +136,7 @@ def test_an_amendment_of_a_state_of_before_repos_keeps_null(env, capsys):
     state.save(cfg, st)
     wait(cfg)
     assert run(env, capsys)[0] == 0
-    assert work(cfg) == (None, None)
+    assert work(cfg) == ("default", None)
 
 
 # AC 3: an unknown name
@@ -209,7 +210,7 @@ def test_a_repo_for_an_item_of_the_runner_origin_is_refused_while_the_work_folde
     (Path(cfg["work"]["home"]) / "7").mkdir(parents=True)
     code, out = run(env, capsys, "--repo", "widget")
     assert code == 1 and out[0].startswith("the work folder ")
-    assert work(cfg) == (None, None)
+    assert work(cfg) == ("default", None)
 
 
 @pytest.mark.parametrize("extra", [[], ["--repo", "widget"]])
@@ -246,3 +247,20 @@ def test_a_new_repository_drops_the_origin_and_the_push_of_the_old_one(env, caps
     assert run(env, capsys, "--repo", "widget")[0] == 0
     st = state.load(cfg, "7")
     assert "remote" not in st and "pushed" not in st
+
+
+def test_an_amendment_with_another_repo_voids_a_high_approval_of_the_spec(env, capsys):
+    """Code review: the owner approved the spec for 1 repository."""
+    cfg, _ = env
+    data = SPEC.read_bytes()
+    for repo, kept in (("widget", True), ("other_2", False)):
+        if repo == "widget":
+            assert run(env, capsys, "--repo", repo)[0] == 0
+        wait(cfg)
+        st = state.load(cfg, "7")
+        st["approvals"] = [{"kind": "high", "spec_sha256": hashlib.sha256(data).hexdigest(),
+                            "spec_bytes": len(data), "time": "T1"}]
+        state.save(cfg, st)
+        assert run(env, capsys, "--repo", repo)[0] == 0
+        (a,) = state.load(cfg, "7")["approvals"]
+        assert ("void" not in a, "kept" in a) == (kept, kept), repo

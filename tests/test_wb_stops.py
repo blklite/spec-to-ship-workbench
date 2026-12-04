@@ -1,4 +1,4 @@
-"""The stops. A wait sets the status, the waiting state of
+"""the stops. A wait sets the status, the waiting state of
 the tracker and 1 comment of at most messages.max_chars characters: the case,
 the question and the run folder. 1 test for each case."""
 
@@ -14,7 +14,7 @@ GO = "SPEC-CHECK 7: GO"
 QUESTIONS = "SPEC-CHECK 7: QUESTIONS - 1 questions"
 READY = "BUILD: READY " + HEAD
 CLOSE = "REVIEW: CLOSE"
-REWORK = "REVIEW: REWORK - 1 blocking"
+REWORK = "[High] Certain a.py:1 - a wrong field (blocking)\nREVIEW: REWORK - 1 blocking"
 CR_CLEAN = "CODE-REVIEW: 0 findings (0 critical, 0 high, 0 medium, 0 low)"
 
 
@@ -81,7 +81,7 @@ def test_case_3_a_high_tier_item_waits_before_the_build(tmp_path, monkeypatch):
 
 
 def test_the_case_3_question_asks_for_no_sha(tmp_path, monkeypatch):
-    """The owner types the command as the question gives it, with no SHA."""
+    """the owner types the command as the question gives it, with no SHA."""
     cfg, personas, r = start(tmp_path, monkeypatch, spec_text=GOOD_SPEC_TEXT.replace(
         "**Tier:** Medium", "**Tier:** High"))
     r.add("spec-checker", GO)
@@ -149,7 +149,7 @@ def test_after_spec_questions_only_a_new_intake_resumes(item, tmp_path, capsys):
     answer = tmp_path / "answer.md"
     answer.write_text("x", encoding="utf-8")
     assert main(["answer", "7", "--file", str(answer)], cfg=cfg, personas=personas) == 1
-    assert "amend the spec, then run wb intake again" in capsys.readouterr().out
+    assert "the answer needs 1 line for each of the 1 points: " in capsys.readouterr().out
     assert state.load(cfg, "7")["status"] == "waiting"
     amended = tmp_path / "amended.md"
     amended.write_text(GOOD_SPEC_TEXT.replace("The greeting is plain text.", "Plain text, black."),

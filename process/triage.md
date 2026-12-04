@@ -15,6 +15,8 @@ Severity follows the reviewer's framework ([roles/reviewer.md](../roles/reviewer
 
 **A different severity.** When the session that controls the item gives a finding a different severity than the check that found it, the record of the finding keeps both severities and the reason, for example `High (review), Low (session): <reason>`. The follow-up list and the report show that record. The higher of the 2 severities sets the action of the table. To act on the lower severity, the session asks the owner.
 
+**The probability grade.** Only a finding that the reviewer verified at its cite, graded Certain or Likely, starts a rework round. A finding that the reviewer did not verify goes to the follow-up list as not verified. A verified Medium finding goes to the follow-up Bug of the batch; it starts no round, which replaces the Medium row for the review.
+
 ## The follow-up list
 
 Each item has 1 follow-up list. Its home is the tracker work item of the item, with a link from the pull request, so each item gets a work item at intake. No finding makes a new item or a new run, and no session files an item for a finding. The owner reads the list in the report and promotes what they want. Only a promotion by the owner makes an item of a finding.

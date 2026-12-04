@@ -17,6 +17,10 @@ CONTRACTS = {
         r"SPEC-CHECK <id>: GO",
         r"SPEC-CHECK <id>: QUESTIONS - <n> questions",
     ],
+    "spec-delta.md": [
+        r"SPEC-CHECK <id>: GO",
+        r"SPEC-CHECK <id>: QUESTIONS - <n> questions",
+    ],
     "build.md": [
         r"BUILD: READY <sha>",
         r"BUILD: BLOCKED - <reason>",
@@ -28,6 +32,10 @@ CONTRACTS = {
     "rework.md": [
         r"REWORK: DONE",
         r"REWORK: BLOCKED - <reason>",
+    ],
+    "spec-lint.md": [
+        r"SPEC-LINT: CLEAN",
+        r"SPEC-LINT: <n> issues",
     ],
 }
 
@@ -126,7 +134,7 @@ def the_job() -> str:
 
 
 def test_the_builder_opens_the_pull_request():
-    """The build commits and stops; the script pushes and opens the pull request."""
+    """the build commits and stops; the script pushes and opens the pull request."""
     assert ("5. Commit on the branch and stop. Do not push or open the pull request."
             " Do not merge, deploy or change the state of the work item.") in the_job()
 
@@ -207,7 +215,7 @@ PLAIN = "Write the last line as plain text, not inside a code block."
 
 @pytest.mark.parametrize("name", sorted(p.name for p in (ROOT / "prompts").glob("*.md")))
 def test_each_prompt_asks_for_a_plain_last_line(name):
-    """The sentence comes before the last-line sentence."""
+    """the sentence comes before the last-line sentence."""
     text = (ROOT / "prompts" / name).read_text(encoding="utf-8")
     assert 0 <= text.find(PLAIN) < text.index("The last line of your reply is exactly")
 
@@ -304,7 +312,7 @@ def test_the_review_output_names_the_claims_checked():
 
 
 def test_the_same_defect_has_a_definition():
-    """Step 2 says what the same defect is."""
+    """step 2 says what the same defect is."""
     step2 = _job_step(2)
     assert "the same defect (the same cause or the same code pattern)" in step2
     # the places to search are in step 2 as well.
@@ -314,7 +322,7 @@ def test_the_same_defect_has_a_definition():
 @pytest.mark.parametrize("name,last", [("build.md", "BUILD: BLOCKED - <reason>"),
                                        ("rework.md", "REWORK: BLOCKED - <reason>")])
 def test_a_blocked_choice_is_written_as_lettered_options(name, last):
-    """The answer buttons of the state page read these lines; the last lines do not change."""
+    """the answer buttons of the state page read these lines; the last lines do not change."""
     text = (ROOT / "prompts" / name).read_text(encoding="utf-8")
     rule = text.index("When you stop with `BLOCKED` because the owner must choose, write the choice as lettered"
                       " options right before the last line of the reply, 1 line for each: `A) ...`, `B) ...`,")
@@ -334,3 +342,141 @@ def test_the_prompts_ask_for_the_lines_of_wb_deliver(name, line):
     text = (ROOT / "prompts" / name).read_text(encoding="utf-8")
     assert 0 <= text.find(f"```\n{line}\n```") < text.index("The last line of your reply is exactly")
     assert last_line_block(text) == CONTRACTS[name]
+
+
+# --- spec lint prompt before intake ---
+
+SPEC_LINT = ROOT / "prompts" / "spec-lint.md"
+SPEC_LINT_KINDS = [
+    "Output and wording",
+    "Endings",
+    "Code facts",
+    "Decision rights",
+    "Scope",
+    "Test pins",
+    "Value",
+    "Live facts",
+]
+
+
+def test_the_spec_lint_names_the_eight_kinds():
+    """AC 1 and AC 3: the 8 checklist kinds appear as headings in order, each with 1 look-for and 1 fix."""
+    text = SPEC_LINT.read_text(encoding="utf-8")
+    checklist = text.split("## Checklist", 1)[1].split("\n## ", 1)[0]
+    assert "8 kinds" in checklist and "7 kinds" not in checklist
+    sections = re.split(r"(?m)^### ", checklist)[1:]
+    headings = [s.splitlines()[0].strip() for s in sections]
+    assert headings == SPEC_LINT_KINDS
+    for heading, body in zip(headings, sections):
+        assert len(re.findall(r"^- \*\*Look for:\*\* \S", body, re.M)) == 1, f"{heading} look-for count"
+        assert len(re.findall(r"^- \*\*Fix:\*\* \S", body, re.M)) == 1, f"{heading} fix count"
+
+
+def test_the_spec_lint_output_and_read_only_rule():
+    """AC 1: exact LINT output form, read-only rule, inputs, and last-line parse."""
+    from runner import lastline
+
+    text = SPEC_LINT.read_text(encoding="utf-8")
+    assert "draft spec text" in text and "checkout of the repository at its base" in text
+    assert "Never edit the spec and never run a test." in text
+    assert "LINT: <kind>: <where in the spec> - <the fix>" in text
+    allowed = lastline.read_allowed(SPEC_LINT)
+    assert allowed == ["SPEC-LINT: CLEAN", "SPEC-LINT: <n> issues"]
+    assert lastline.matches("SPEC-LINT: CLEAN", allowed)
+    assert lastline.matches("SPEC-LINT: 3 issues", allowed)
+    assert not lastline.matches("SPEC-LINT: 3", allowed)
+
+
+PIN_SENTENCE = (
+    "Earlier tests unedited, except the tests that pin a value this spec changes: "
+    'the builder updates only those, as `process/decision-rights.md` ("A pinned value in a test") allows, '
+    "in 1 separate commit, and names them in the PR."
+)
+
+
+def test_the_spec_format_has_the_pin_sentence_and_the_lint_rule():
+    """AC 2: docs/specs.md template Checks holds the exact pin sentence; Rules has a lint-before-intake bullet."""
+    text = (ROOT / "docs" / "specs.md").read_text(encoding="utf-8")
+    template = text.split("```markdown\n", 1)[1].split("\n```", 1)[0]
+    checks = template.split("## Checks (<tier> tier)", 1)[1].split("\n## ", 1)[0]
+    assert PIN_SENTENCE in checks
+    rules = text.split("\n## Rules\n", 1)[1]
+    bullets = [line for line in rules.splitlines() if line.startswith("- ")]
+    lint_bullets = [
+        b for b in bullets
+        if "lint" in b.lower() and "before" in b.lower() and "intake" in b.lower()
+        and "[prompts/spec-lint.md](../prompts/spec-lint.md)" in b
+    ]
+    assert len(lint_bullets) == 1, bullets
+
+
+# --- live facts in docs/specs.md and prompts/spec-lint.md ---
+
+
+def test_the_spec_template_has_the_needs_on_the_host_list():
+    """AC 1: Needs on the host and its sample entry sit directly after the Live steps line."""
+    text = (ROOT / "docs" / "specs.md").read_text(encoding="utf-8")
+    template = text.split("```markdown\n", 1)[1].split("\n```", 1)[0]
+    header_lines = template.split("\n## Story", 1)[0].splitlines()
+    live_idx = header_lines.index("**Live steps:** <none, or the live steps>")
+    assert header_lines[live_idx + 1] == "**Needs on the host:**"
+    assert header_lines[live_idx + 2] == "- <thing> (<kind>), on <host> as <user>: <read-only proof command>"
+
+
+def test_the_spec_rules_state_the_live_facts():
+    """AC 2: docs/specs.md Rules state each of the 6 live-facts rules (a)-(f)."""
+    text = (ROOT / "docs" / "specs.md").read_text(encoding="utf-8")
+    rules = text.split("\n## Rules\n", 1)[1].split("\n## ", 1)[0]
+    for phrase in (
+        # (a) non-none has the list; none leaves it out
+        "When `**Live steps:**` is not `none`, add `**Needs on the host:**` directly after it; a spec with `none` leaves the list out.",
+        # (b) each needed thing on the live host with the 5 kinds and a read-only proof
+        "names each thing the change needs on the live host (module, schema, unit, path, outside-service setting), each with a read-only proof command.",
+        # (c) host, user, and user can read each path
+        "Each command names its host and its user, and that user can read each path in the command.",
+        # (d) outside-service setting exists on the account, and compares 2 equal values
+        "An outside-service setting that the step needs has a read-only proof that it exists on the account, and where 2 values must be equal the proof compares them.",
+        # (e) smoke-run AC after deploy with command, host, user and expected result
+        "1 AC of the spec is a smoke run on the host after the deploy, with its command, host, user and expected result.",
+        # (f) each block of live-step text written for the owner names its host and user
+        "Each block of live-step text that a session writes for the owner names its host and user.",
+    ):
+        assert phrase in rules, phrase
+
+
+def _live_facts_section() -> str:
+    text = SPEC_LINT.read_text(encoding="utf-8")
+    checklist = text.split("## Checklist", 1)[1].split("\n## ", 1)[0]
+    return checklist.split("\n### Live facts\n", 1)[1].split("\n### ", 1)[0]
+
+
+def test_the_spec_lint_live_facts_look_for():
+    """AC 4: Live facts has exactly 1 Look for line and 1 Fix line, and Look for names all 6 cases."""
+    body = _live_facts_section()
+    look_fors = re.findall(r"^- \*\*Look for:\*\* (.+)$", body, re.M)
+    fixes = re.findall(r"^- \*\*Fix:\*\* (.+)$", body, re.M)
+    assert len(look_fors) == 1, body
+    assert len(fixes) == 1, body
+    look_for = look_fors[0]
+    for case in (
+        "no `**Needs on the host:**` list",
+        "a thing that the live step uses and the list lacks",
+        "an entry with no read-only proof, host or user",
+        "a command (a proof or a live step) with no named host or user, or with a path that its user cannot read (for example a home folder of another user)",
+        "an outside-service setting (for example a login method) with no proof that it exists on the account, or that no AC or Ruling asks for",
+        "no smoke-run AC",
+    ):
+        assert case in look_for, case
+
+
+def test_the_spec_lint_live_facts_no_false_report():
+    """AC 5: Live facts states the 5 no-false-report and text-only rules."""
+    body = _live_facts_section()
+    for statement in (
+        "A spec whose `**Live steps:**` line is `none` gets no Live facts issue unless its ACs or Delivery describe a write to production or to what the users see",
+        "a spec with no `**Live steps:**` line is an issue",
+        "A spec with `**Live steps:** none` that has a `**Needs on the host:**` list is an issue",
+        "A routine deploy of the runner is not a live step",
+        "Never run a proof command and never call the host: check the text only.",
+    ):
+        assert statement in body, statement

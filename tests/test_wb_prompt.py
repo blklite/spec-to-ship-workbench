@@ -1,4 +1,4 @@
-"""The prompt of a step is an Inputs block, then the stage
+"""the prompt of a step is an Inputs block, then the stage
 prompt byte for byte; replies pass by path."""
 
 from __future__ import annotations
@@ -88,7 +88,8 @@ def test_a_blocked_step_is_no_input(tmp_path):
                ("rework", "rework", {"verdict": "BLOCKED"})], answers=["/answers/001.md"])
     lines, _ = written(tmp_path, st, "rework")
     assert [x.split(":")[0] for x in replies(lines)] == ["- Reply of step 3 (reviewer)"]
-    assert lines[-1] == "- Owner answer: /answers/001.md"
+    assert lines[-2] == "- Owner answer: /answers/001.md"
+    assert lines[-1].startswith("- Test wrapper: python3 ")
     st = item([("spec-check", "spec-checker", {"verdict": "GO"}), ("build", "builder", {"verdict": "BLOCKED"})])
     assert [x.split(":")[0] for x in replies(written(tmp_path, st, "builder")[0])] == [
         "- Reply of step 1 (spec-checker)"]

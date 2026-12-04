@@ -1,4 +1,4 @@
-"""An optional `wrap` command for each runner.
+"""an optional `wrap` command for each runner.
 
 The step runs `wrap` + the argv of the adapter. A fake wrap (a shim on
 tests/fixtures/runner/fake_wrap.py) records its argv and then runs the command

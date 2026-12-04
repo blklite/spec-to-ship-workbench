@@ -3,6 +3,7 @@
 **Status:** Checked. **Work item:** an example link.
 **Tier:** Medium (a page that a reader sees). **Size:** Small, $40, 2 hours, 2 rework rounds.
 **Tests that the item can retire:** none.
+**Value:** 5 platform - an example greeting for the start page
 
 ## Story
 

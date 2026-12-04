@@ -132,6 +132,32 @@ def test_shipped_prices_load():
     assert p["models"]
 
 
+def test_the_shipped_neon_price_gives_1_558_for_1_call_of_a_review_run():
+    """1 Neon review run: 276,797 in, 1,425,077 cache read, 34,232 out (thinking included) at list price."""
+    p = cost.load_prices(ROOT / "cost" / "prices.json")
+    call = {"model": "gemini-4-neon-high", "in": 276797, "cr": 1425077, "cw5": 0, "cw1": 0, "out": 34232,
+            "think": 0, "chars": 0}
+    r = cost.price_calls({"run": call}, p)
+    assert (r["calls"], round(r["low"], 3), r["unpriced"]) == (1, 1.558, {})
+    assert "ai.google.dev" in p["source"] and "the output count includes the thinking tokens" in p["source"]
+
+
+def test_the_shipped_sol_6_2_price_gives_0_32_for_1_call():
+    """1 gpt-6.2-sol call: 100k in, 200k cache read, 10k out at list price ($0.20 + $0.02 + $0.10)."""
+    p = cost.load_prices(ROOT / "cost" / "prices.json")
+    call = {"model": "gpt-6.2-sol", "in": 100000, "cr": 200000, "cw5": 0, "cw1": 0, "out": 10000,
+            "think": 0, "chars": 0}
+    r = cost.price_calls({"run": call}, p)
+    assert (r["calls"], round(r["low"], 3), r["unpriced"]) == (1, 0.32, {})
+    assert p["models"]["gpt-6.2-sol"] == {"input": 2.0, "output": 10.0, "cache_read": 0.1}
+    assert (
+        " gpt-6.2-sol was checked on 2026-11-28 on the same OpenAI page. "
+        "It carries its short-prompt price (up to 272K input tokens); "
+        "a longer request costs more, which this file does not model."
+    ) in p["source"]
+    assert "gpt-6.1-sol: up to 272K input tokens" in p["source"]
+
+
 def test_bad_prices_file_is_rejected(tmp_path):
     bad = tmp_path / "p.json"
     bad.write_text(json.dumps({"cache_write_multiplier": {"5m": 1.25}, "chars_per_token": 3.2, "models": {}}))

@@ -28,27 +28,6 @@ For each item (or the 1 that `--item` names), the command makes a throwaway clon
 
 `found` and `missed` are empty: the main session fills them from `expected.md` (for example `F1, F3`). The time limit `--timeout` is in seconds, default 1800. The clone is in the temporary folder (`TMPDIR`); the run folder is under `runs/`, as for each step. A usage error (an unknown runner or item, a base that is not in the history) exits 2.
 
-## Add your own item
-
-This repo ships no reference item: the items are completed items of your own work. To add 1:
-
-1. Pick a completed item whose spec check has a known result, and make the folder `reference/<id>/`.
-2. Write `item.toml`, for example:
-
-   ```toml
-   id = "<id>"
-   step = "spec-check"
-   base = "<commit id, 7 to 40 hex digits>"
-   reconstructed = false
-   ```
-
-   `base` is a commit of this repo's history, the one that the spec check read.
-3. Copy the spec that the check read to `spec.md`, with private names made neutral, at most `config:specs.max_kb`.
-4. Write `expected.md`: the verdict line (`**Verdict:**`) and each known finding, `- **F1 ...`, from the recorded result.
-5. Add the recorded row to `results.md`, with the work item as its source.
-
-Then run `python -m runner.reference --runner R --item <id>` for each new runner.
-
 ## The rule
 
 A new runner runs each reference item before a role maps to it. Its rows go in `results.md` with the run folder. A missed finding is a fact for the comparison, not a failure.

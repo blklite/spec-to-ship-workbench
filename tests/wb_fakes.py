@@ -42,6 +42,9 @@ def make_cfg(tmp_path: Path) -> tuple[dict, dict]:
     cfg = copy.deepcopy(EXAMPLE)
     cfg["state"]["home"] = str(tmp_path / "state")
     cfg["work"]["home"] = str(tmp_path / "work")
+    cfg["tokens"] = {"sessions_file": str(tmp_path / "token-sessions.jsonl"),  # never the files of the host
+                     "register_file": str(tmp_path / "token-sessions.toml"),
+                     "weekly_day": "Sun", "weekly_time": "23:59"}  # a test of notify sees a token push only if it asks
     cfg["runners"] = {}
     personas = {"roles": {}}
     replies = tmp_path / "replies"
